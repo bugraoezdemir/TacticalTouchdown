@@ -180,8 +180,12 @@ def test_a_touch_back_against_his_run_is_a_race_he_can_lose():
 
 @inertia
 def test_standing_still_every_direction_is_the_same_to_him():
+    """Without a facing (FB_FACE_PLAN: with one, the way he faces costs a
+    turn, tests/test_face_plan.py)."""
     state, carrier = _carrier((0.0, 0.0))
+    carrier.facing = None
     o = _opponent(state, (50.0, 26.0))
+    o.facing = None
     assert _race(carrier, [o], (1.0, 0.0)) == pytest.approx(_race(carrier, [o], (-1.0, 0.0)), abs=1e-6)
 
 

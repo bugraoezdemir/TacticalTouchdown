@@ -23,7 +23,9 @@ def _land(vh, vz0):
 
 
 def test_lofted_ball_lands_where_it_was_aimed():
-    for dist in (15.0, 30.0, 50.0):
+    # 45 m, not 50: against the air (ball_flight.AIR_DRAG) a 22 deg ball
+    # reaches ~46 m within LOFT_SPEED_MAX.
+    for dist in (15.0, 30.0, 45.0):
         for angle in (22.0, 38.0):
             vh, vz0, T = loft_launch(dist, angle)
             x, t = _land(vh, vz0)

@@ -156,6 +156,7 @@ ROUTES = {
     ("POST", "/tournament/start-match"): _start_match,
     ("POST", "/tournament/finish-match"): lambda q, b: tournament.finish_match(),
     ("POST", "/tournament/advance"): lambda q, b: tournament.advance(),
+    ("POST", "/tournament/next-season"): lambda q, b: tournament.next_season(),
     ("POST", "/tournament/reset"): lambda q, b: tournament.reset(),
 }
 
@@ -172,7 +173,8 @@ def handle(method: str, path: str, query: dict[str, str], body: str | None) -> t
         return e.status_code, _detail(str(e.detail))
     except ValidationError as e:
         return 422, _detail(str(e))
-    if method == "POST" and path.startswith("/tournament/"):
+    # A Match-tab change to the user's side is stored in the season too.
+    if method == "POST" and (path.startswith("/tournament/") or path == "/simulate/tactics"):
         _changed = True
     return 200, result.model_dump_json() if isinstance(result, BaseModel) else json.dumps(result)
 

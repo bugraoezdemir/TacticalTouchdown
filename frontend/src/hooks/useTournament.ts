@@ -80,14 +80,21 @@ export function useTournament() {
   const startMatch = useCallback(() => call("start-match"), [call]);
   const finishMatch = useCallback(() => call("finish-match"), [call]);
   const advance = useCallback(() => call("advance"), [call]);
+  const nextSeason = useCallback(() => call("next-season"), [call]);
   const setTeamTactics = useCallback(
-    (teamId: number, patch: Record<string, number | string>) =>
+    (teamId: number, patch: Record<string, unknown>) =>
       call("tactics", { team_id: teamId, ...patch }),
+    [call],
+  );
+
+  const setTeamStrategy = useCallback(
+    (teamId: number, weights: Record<string, number>) =>
+      call("strategy", { team_id: teamId, weights }),
     [call],
   );
 
   return {
     tournament, busy, error,
-    create, clear, startMatch, finishMatch, advance, setTeamTactics, refresh,
+    create, clear, startMatch, finishMatch, advance, nextSeason, setTeamTactics, setTeamStrategy, refresh,
   };
 }

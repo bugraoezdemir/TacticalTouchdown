@@ -19,6 +19,12 @@ from app.engine.factory import build_test_state
 from app.engine.game_loop import tick
 from app.engine.physics import in_penalty_area, resolve_possession
 
+from app.engine.restart_runs import RESTART_RUNS
+
+# Goal kicks and throw-ins laid out by teleport after a fixed pause: the
+# FB_RESTART_RUNS=0 version. Taken on the run, see tests/test_restart_runs.py.
+teleport_only = pytest.mark.skipif(RESTART_RUNS, reason="FB_RESTART_RUNS=1: restarts on the run")
+
 
 def force_goal_kick(state):
     """Away attacks leftward, so away putting it out at x<0 is a goal kick."""
@@ -32,6 +38,7 @@ def force_goal_kick(state):
 
 # -- Goal kicks ---------------------------------------------------------------
 
+@teleport_only
 def test_a_goal_kick_clears_attackers_out_of_the_box():
     state = build_test_state(seed=0)
     # Camp four attackers on the keeper, as a real attack leaves them.
@@ -44,6 +51,7 @@ def test_a_goal_kick_clears_attackers_out_of_the_box():
     assert inside == [], f"{len(inside)} attackers still in the box"
 
 
+@teleport_only
 def test_a_goal_kick_leaves_the_keeper_room():
     """0.5 m from the keeper was the measured worst case, which is how they
     took it off him and scored."""

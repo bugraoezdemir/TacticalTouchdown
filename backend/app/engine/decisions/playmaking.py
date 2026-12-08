@@ -11,9 +11,12 @@ is not a special case -- it is a pass candidate whose receiver has been told to
 show up.
 """
 from __future__ import annotations
+from ..ball_physics import nominal_pass_speeds as _nps
 
 import numpy as np
+from .. import luck as _luck
 
+from . import mind as _mind
 from ..ball_physics import nominal_pass_speed, travel_ticks
 from ..constants import (
     BALL_FRICTION_COEFF,
@@ -51,7 +54,7 @@ def _times(players: "list[Player]", spot: np.ndarray) -> list[float]:
     if kinematics.INERTIA:
         P = np.array([p.pos for p in players]); V = np.array([p.velocity for p in players])
         S = np.array([p.speed for p in players])
-        return [float(t) for t in reach_ticks(P, V, S, spot[None, :])]
+        return [float(t) for t in reach_ticks(P, V, S, spot[None, :], facing=kinematics.faces_if(players))]
     return [distance(p.pos, spot) / max(p.speed, 1e-9) for p in players]
 
 
@@ -243,7 +246,7 @@ def choose_attack_runners(
     count = int(wanted)
     # Keep the fractional part meaningful rather than truncating it away: at
     # 0.5x the carrier should still sometimes call a single runner.
-    if state.rng.random() < wanted - count:
+    if _luck.rng(state, "runner_call", carrier).random() < wanted - count:
         count += 1
     if count <= 0:
         return ()
@@ -337,14 +340,18 @@ def _choose_joiners(carrier: "Player", state: "GameState"):
             continue
         pts = np.array(spots)
         if kinematics.INERTIA:
-            ticks = np.asarray(reach_ticks(m.pos, m.velocity, max(m.speed, 1e-9), pts), dtype=float)
-            t_opp = (np.asarray(reach_ticks(OP[None], OV[None], OS[None], pts[:, None]), dtype=float).min(axis=1)
+            # Foresight: his facing and theirs (kinematics.FORESIGHT).
+            FO = kinematics.faces_if(outfield)
+            ticks = np.asarray(reach_ticks(m.pos, m.velocity, max(m.speed, 1e-9), pts,
+                                           facing=kinematics.face_if(m)), dtype=float)
+            t_opp = (np.asarray(reach_ticks(OP[None], OV[None], OS[None], pts[:, None],
+                                            facing=None if FO is None else FO[None]), dtype=float).min(axis=1)
                      if len(outfield) else np.full(len(pts), np.inf))
         else:
             ticks = np.hypot(pts[:, 0] - m.pos[0], pts[:, 1] - m.pos[1]) / max(m.speed, 1e-9)
             t_opp = (np.min(np.hypot(pts[:, None, 0] - OP[None, :, 0], pts[:, None, 1] - OP[None, :, 1])
                             / OS[None, :], axis=1) if len(outfield) else np.full(len(pts), np.inf))
-        first = 1.0 / (1.0 + np.exp(np.clip((ticks - t_opp) / JOIN_RACE_TAU, -50.0, 50.0)))
+        first = 1.0 / (1.0 + np.exp(np.clip((ticks - t_opp) / _mind.of(team).JOIN_RACE_TAU, -50.0, 50.0)))
         ours = first >= JOIN_MIN_RACE
         if running:
             ours[-1] = True                     # his current spot stays judged
@@ -356,7 +363,7 @@ def _choose_joiners(carrier: "Player", state: "GameState"):
     here = np.array([m.pos for m, _, _, _ in rows])
     allpts = np.concatenate([here] + [pts for _, pts, _, _ in rows])
     gaps = np.hypot(allpts[:, 0] - ball[0], allpts[:, 1] - ball[1])
-    paces = np.array([nominal_pass_speed(BALL_FRICTION_COEFF, float(g)) for g in gaps])
+    paces = _nps(BALL_FRICTION_COEFF, gaps)
     lanes = route_survival_many(ball, allpts, paces, BALL_FRICTION_COEFF, opponents)
     worth = lanes * np.array([position_value(p, goal_x) * space_quality(p, opponents) for p in allpts])
 
@@ -366,12 +373,12 @@ def _choose_joiners(carrier: "Player", state: "GameState"):
         now = float(worth[r])
         there = worth[at:at + len(pts)] * first
         gain = there - now
-        score = np.where(gain > JOIN_MIN_GAIN, there, -1.0) / (1.0 + ticks / JOIN_REACH_TAU)
+        score = np.where(gain > _mind.of(team).JOIN_MIN_GAIN, there, -1.0) / (1.0 + ticks / JOIN_REACH_TAU)
         running = m.attack_call is not None and m.attack_call.spot is not None
         if running and np.allclose(pts[-1], m.attack_call.spot):
             score[-1] *= 1.0 + JOIN_STICKY      # his current spot
         k = int(np.argmax(score))
-        if gain[k] > JOIN_MIN_GAIN:
+        if gain[k] > _mind.of(team).JOIN_MIN_GAIN:
             s = float(score[k]) * (1.0 + JOIN_STICKY if running else 1.0)
             best[m.player_id] = (s, pts[k].copy(), m)
         at += len(pts)
@@ -379,7 +386,7 @@ def _choose_joiners(carrier: "Player", state: "GameState"):
     # Send the best, one at a time: each man who goes leaves less cover.
     behind = {m.player_id for m in mates}       # who is staying back
     chosen = []
-    exponent = JOIN_RISK_EXPONENT / setting
+    exponent = _mind.of(team).JOIN_RISK_EXPONENT / setting
     while best and len(chosen) < wanted:
         def total(item):
             s, _, m = item
@@ -413,9 +420,11 @@ def _run_spots(mate, state, team) -> list:
         if (x - float(mate.pos[0])) * d >= 2.0:      # a run goes forward
             out.append(np.array([x, y]))
 
+    scale = _mind.of(team, mate).JOIN_LENGTH_SCALE          # his own mind, where he stands
     for angle in JOIN_RUN_ANGLES:
         a = np.radians(angle)
         for length in JOIN_RUN_LENGTHS:
+            length = length * scale
             keep(float(mate.pos[0]) + d * length * np.cos(a), float(mate.pos[1]) + length * np.sin(a))
     if (line - float(mate.pos[0])) * d >= 5.0:
         keep(line, float(mate.pos[1]))
@@ -444,7 +453,7 @@ def _risk(mate, behind: set, state, team) -> float:
     mine = (float(mate.pos[0]) - own_goal_x) * team.direction
     others = [o for o in (state.get_player(pid) for pid in behind if pid != mate.player_id)
               if (float(o.pos[0]) - own_goal_x) * team.direction < mine]
-    shortage = max(0.0, 1.0 - len(others) / JOIN_REST_DEFENCE)
+    shortage = max(0.0, 1.0 - len(others) / _mind.of(team).JOIN_REST_DEFENCE)
     if mine < PITCH_LENGTH / 2.0:
         # Only in our half does the area he leaves need covering: a forward
         # with nobody near him has no flank to leave open.

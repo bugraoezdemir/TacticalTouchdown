@@ -1,9 +1,7 @@
 import { useState } from "react";
-import type {
-  Tournament,
-  TeamTacticsDTO,
-  TeamStatsDTO,
-} from "../types/simulation";
+import type { Fixture, TableRow, Tournament } from "../types/simulation";
+import { buildRows } from "./StatsTable";
+import { KitSwatch, sliderTitle, tone } from "./ProfilesTab";
 
 interface Props {
   tournament: Tournament | null;
@@ -11,139 +9,50 @@ interface Props {
   onCreate: (seed: number, userTeamIndex: number) => void;
   onStartMatch: () => void;
   onAdvance: () => void;
+  onNextSeason: () => void;
   onNew: () => void;
 }
 
-/** The eight names are fixed, so setup can offer them before a tournament
- *  exists. Kept in sync with engine/tournament.py CITY_NAMES. */
+/** The names are fixed, so setup can offer them before a tournament exists.
+ *  Kept in sync with engine/tournament.py CITY_NAMES. */
 const CITY_NAMES = [
-  "Aachen",
-  "Augsburg",
-  "Berlin",
-  "Bochum",
-  "Bremen",
-  "Dortmund",
-  "Dresden",
-  "Essen",
-  "Freiburg",
-  "Hamburg",
-  "Hannover",
-  "Kiel",
-  "Leipzig",
-  "Mainz",
-  "Munster",
-  "Nurnberg",
-  "Rostock",
-  "Stuttgart",
+  "Aachen", "Augsburg", "Berlin", "Bielefeld", "Bochum", "Bonn",
+  "Bremen", "Dortmund", "Dresden", "Erfurt", "Essen", "Freiburg",
+  "Hamburg", "Hannover", "Karlsruhe", "Kassel", "Kiel", "Leipzig",
+  "Lubeck", "Mainz", "Munster", "Nurnberg", "Rostock", "Stuttgart",
 ];
-
-/** Every numeric slider a team has, in sidebar order. All of them: a partial
- *  profile hides exactly the parameter you are trying to reason about, and the
- *  full header row is abbreviated so it still fits. */
-const PROFILE: { key: keyof TeamTacticsDTO; label: string; title: string }[] = [
-  { key: "shoot", label: "Sht", title: "Shoot" },
-  { key: "pass_", label: "Pas", title: "Pass" },
-  { key: "dribble", label: "Drb", title: "Dribble" },
-  { key: "direct", label: "Dir", title: "Direct pass" },
-  { key: "one_two", label: "1-2", title: "One-two" },
-  { key: "attack_call", label: "Atk", title: "Attack call" },
-  { key: "roaming", label: "Rom", title: "Roaming" },
-  { key: "pass_range", label: "Rng", title: "Pass range" },
-  { key: "possession", label: "Pos", title: "Possession" },
-  { key: "wing_attacks", label: "Wng", title: "Wing attacks" },
-  { key: "crossing", label: "Crs", title: "Crosses" },
-  { key: "lofted", label: "Air", title: "Lofted balls" },
-  { key: "risk", label: "Rsk", title: "Risk" },
-  { key: "tempo", label: "Tmp", title: "Tempo" },
-  { key: "press_aggression", label: "PrA", title: "Press aggression" },
-  { key: "pressing", label: "Prs", title: "Press numbers" },
-  { key: "man_marking", label: "Man", title: "Man marking" },
-  { key: "offensiveness", label: "Dep", title: "Depth" },
-  { key: "breadth", label: "Brd", title: "Breadth" },
-  { key: "compactness", label: "Cmp", title: "Compactness" },
-];
-
-/** Match stats, rendered the same way for both sides. Possession is shown as
- *  a share rather than raw ticks, which is meaningless to a reader. */
-const STAT_ROWS: {
-  key: string;
-  label: string;
-  render: (s: TeamStatsDTO) => string;
-}[] = [
-  { key: "shots", label: "Shots", render: (s) => String(s.shots) },
-  {
-    key: "on_target",
-    label: "On target",
-    render: (s) => String(s.shots_on_target),
-  },
-  { key: "passes", label: "Passes", render: (s) => String(s.passes) },
-  {
-    key: "completion",
-    label: "Pass %",
-    render: (s) =>
-      s.passes > 0
-        ? `${Math.round((s.passes_completed / s.passes) * 100)}%`
-        : "—",
-  },
-  { key: "saves", label: "Saves", render: (s) => String(s.saves) },
-  { key: "corners", label: "Corners", render: (s) => String(s.corners) },
-  { key: "throw_ins", label: "Throw-ins", render: (s) => String(s.throw_ins) },
-  {
-    key: "goal_kicks",
-    label: "Goal kicks",
-    render: (s) => String(s.goal_kicks),
-  },
-];
-
-function tone(value: number): string {
-  // Three buckets rather than a gradient: the point is to spot a team's
-  // extremes at a glance, not to read the number off the colour.
-  if (value >= 1.25) return "high";
-  if (value <= 0.75) return "low";
-  return "mid";
-}
 
 export function TournamentPanel({
-  tournament, busy, onCreate, onStartMatch, onAdvance, onNew,
+  tournament, busy, onCreate, onStartMatch, onAdvance, onNextSeason, onNew,
 }: Props) {
-  const [seed, setSeed] = useState(0);
-  const [teamIdx, setTeamIdx] = useState(0);
   // Which result row is showing its stats, as "homeId-awayId".
   const [expanded, setExpanded] = useState<string | null>(null);
+  // The past seasons are their own page, reached from a link under the title.
+  const [showHistory, setShowHistory] = useState(false);
 
   if (!tournament) {
     return (
       <div className="tournament-setup">
-        <h2>New tournament</h2>
+        <h2>Frozen minds, moving tactics</h2>
         <p className="muted">
-          Eight teams, home and away — 56 matches over 14 matchdays. Every side
-          but yours gets its own tactics, kept for the whole season.
+          The 24 sides of the mind ladder as they stood after its season 131,
+          on the new engine (crossing and run values, a ball from behind hard
+          to strike first time; defenders weigh their options and close the carrier's exits together):
+          six leagues of four, home and away, six matchdays a season. Every
+          side keeps the mind it had then, for good. Only tactics change. All
+          sides start with a plain 4-4-2. After a season, sides due in League
+          4 are crossed with a side of Leagues 1 and 2 and one slider is
+          nudged, sides due in League 5 vary 1–5 sliders, sides due in League
+          6 get fresh tactics. A league winner and a runner-up keep their
+          tactics. You manage Freiburg, which thinks with the engine's own
+          mind and starts in League 5.
         </p>
-        <label>
-          Your team
-          <select
-            value={teamIdx}
-            onChange={(e) => setTeamIdx(Number(e.target.value))}
-          >
-            {CITY_NAMES.map((name, i) => (
-              <option key={name} value={i}>{name}</option>
-            ))}
-          </select>
-        </label>
-        <label>
-          Seed
-          <input
-            type="number"
-            value={seed}
-            onChange={(e) => setSeed(Number(e.target.value))}
-          />
-        </label>
         <button
           className="primary"
           disabled={busy}
-          onClick={() => onCreate(seed, teamIdx)}
+          onClick={() => onCreate(0, CITY_NAMES.indexOf("Freiburg"))}
         >
-          Create tournament
+          Start as Freiburg
         </button>
       </div>
     );
@@ -152,6 +61,32 @@ export function TournamentPanel({
   const day = tournament.current_matchday;
   const dayFixtures = tournament.fixtures.filter((f) => f.matchday === day);
   const userFixture = dayFixtures.find((f) => f.involves_user);
+  const teamById = new Map(tournament.teams.map((t) => [t.team_id, t]));
+  const kitOf = (id: number) => teamById.get(id)?.kit;
+  const leagues = tournament.divisions.length;
+  const leagueName = (d: number) => `League ${d}`;
+  const byLeague = (list: Fixture[]) =>
+    [...new Set(list.map((f) => f.division))].sort((a, b) => a - b)
+      .map((d) => ({ division: d, fixtures: list.filter((f) => f.division === d) }));
+
+  const zone = (division: number, row: TableRow, size: number): string => {
+    // The ladder: one up, one down; the third and fourth of the lower three
+    // leagues, and the side relegated into them, have their tactics changed.
+    const i = row.position - 1;
+    const last = i === size - 1;
+    if (tournament.ladder) {
+      // The training ladder: two up, two down.
+      if (i === 0 && division === 1) return "zone-champion";
+      if (i < 2 && division > 1) return "zone-up";
+      if (i >= size - 2 && division < leagues) return "zone-down";
+      return "";
+    }
+    if (i === 0 && division === 1) return "zone-champion";
+    if (i === 0) return "zone-up";
+    if (last && division < leagues) return division >= leagues - 3 ? "zone-down-vary" : "zone-down";
+    if (i >= 2 && division >= leagues - 2) return "zone-vary";
+    return "";
+  };
 
   // Every completed matchday, newest first. Without this the user only ever
   // saw the CURRENT day's fixtures, so results vanished the moment the season
@@ -166,11 +101,23 @@ export function TournamentPanel({
   return (
     <div className="tournament">
       <div className="tournament-header">
-        <h2>
-          {tournament.finished
-            ? "Season complete"
-            : `Matchday ${day} of ${tournament.matchdays}`}
-        </h2>
+        <div>
+          <h2>
+            {tournament.window_open
+              ? `Season ${tournament.season - 1} · complete · transfer window open`
+              : <>Season {tournament.season} ·{" "}
+                {tournament.finished
+                  ? "complete"
+                  : `Matchday ${day} of ${tournament.matchdays}`}</>}
+          </h2>
+          {tournament.history.length > 0 && (
+            <button className="link-button" onClick={() => setShowHistory(!showHistory)}>
+              {showHistory
+                ? `← Back to season ${tournament.season}`
+                : `Past seasons (${tournament.history.length}) →`}
+            </button>
+          )}
+        </div>
         <div className="tournament-actions">
           <button
             className="primary"
@@ -179,7 +126,7 @@ export function TournamentPanel({
           >
             Play my match
           </button>
-          <button
+          {!tournament.ladder && <button
             disabled={busy || tournament.finished || tournament.user_match_pending
               || job?.running === true}
             onClick={onAdvance}
@@ -190,7 +137,22 @@ export function TournamentPanel({
             }
           >
             {busy ? "Starting…" : "Advance"}
-          </button>
+          </button>}
+          {tournament.finished && (
+            <button
+              className="primary"
+              disabled={busy || job?.running === true}
+              onClick={onNextSeason}
+              title={tournament.window_open
+                ? "Close the transfer window (open offers expire) and draw the new fixtures"
+                : tournament.ladder
+                ? "Two up and two down per league, the draft in Leagues 3 and 4, then the transfer window (see the Transfers tab)"
+                : "One up and one down per league, the search changes the lower leagues' tactics, and the new fixtures are drawn"}
+            >
+              {tournament.window_open ? `Close the window, start season ${tournament.season}`
+                : tournament.ladder ? `End season ${tournament.season}` : `Start season ${tournament.season + 1}`}
+            </button>
+          )}
           <button disabled={busy} onClick={onNew}>
             New tournament
           </button>
@@ -200,7 +162,11 @@ export function TournamentPanel({
       {job?.running && (
         <div className="sim-progress">
           <div className="sim-progress-text">
-            Simulating matchday {job.matchday} — {job.done} of {job.total} done
+            {tournament.ladder
+              ? (job.matchday === 0
+                ? `Every club against the engine — ${job.done} of ${job.total} matches done`
+                : `Matchday ${job.matchday}: the other games, every club's training and the learning (then, after the last matchday, every club against the engine) — ${job.done} of ${job.total} done`)
+              : `Simulating matchday ${job.matchday} — ${job.done} of ${job.total} done`}
           </div>
           <div className="sim-progress-track">
             <div
@@ -211,7 +177,7 @@ export function TournamentPanel({
             />
           </div>
           <div className="sim-progress-note">
-            Matches run in parallel, so all three finish at about the same time.
+            Matches run in parallel, a few at a time.
           </div>
         </div>
       )}
@@ -224,65 +190,145 @@ export function TournamentPanel({
         </p>
       )}
 
+      {showHistory && tournament.history.length > 0 ? (
+        <div className="season-history">
+          {tournament.history.map((h, i) => (
+            <details key={h.season} className="season-record" open={i === 0}>
+              <summary>
+                Season {h.season}: champions{" "}
+                <strong>{h.divisions[0]?.table[0]?.name}</strong>
+                {h.divisions.slice(1).map((d) => (
+                  <span key={d.division} className="muted">
+                    {" "}· {d.name}: {d.table[0]?.name}
+                  </span>
+                ))}
+              </summary>
+              <div className="season-tables">
+                {h.divisions.map((d) => (
+                  <div key={d.division}>
+                    <h4>{d.name}</h4>
+                    <ol className="season-final">
+                      {d.table.map((r) => (
+                        <li key={r.team_id} className={r.is_user ? "user-row" : ""}>
+                          <KitSwatch kit={kitOf(r.team_id)} />{r.name}
+                          <span className="muted"> {r.points}</span>
+                        </li>
+                      ))}
+                    </ol>
+                  </div>
+                ))}
+              </div>
+              <p className="muted">
+                Up: {h.promoted.map((id) => teamById.get(id)?.name).join(", ")}
+                <br />
+                Down: {h.relegated.map((id) => teamById.get(id)?.name).join(", ")}
+              </p>
+              {h.changes.length > 0 && (
+                <table className="match-stats">
+                  <thead>
+                    <tr><th>Side</th><th>Change</th><th>Slider</th><th>Was</th><th>Now</th></tr>
+                  </thead>
+                  <tbody>
+                    {h.changes.map((c, j) => (
+                      <tr key={j}>
+                        <td>{c.name}</td>
+                        <td>{c.kind ?? "varied"}</td>
+                        <td>{sliderTitle(c.slider)}</td>
+                        <td>{c.old.toFixed(2)}</td>
+                        <td className={`bias-${tone(c.new)}`}>{c.new.toFixed(2)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+            </details>
+          ))}
+        </div>
+      ) : (
       <div className="tournament-body">
         <section>
-          <h3>Table</h3>
-          <table className="league-table">
-            <thead>
-              <tr>
-                <th></th><th>Team</th><th>P</th><th>W</th><th>D</th><th>L</th>
-                <th>GF</th><th>GA</th><th>GD</th><th>Pts</th>
-              </tr>
-            </thead>
-            <tbody>
-              {tournament.table.map((row) => (
-                <tr key={row.team_id} className={row.is_user ? "user-row" : ""}>
-                  <td className="muted">{row.position}</td>
-                  <td>{row.name}</td>
-                  <td>{row.played}</td>
-                  <td>{row.won}</td>
-                  <td>{row.drawn}</td>
-                  <td>{row.lost}</td>
-                  <td>{row.goals_for}</td>
-                  <td>{row.goals_against}</td>
-                  <td>{row.goal_difference > 0 ? `+${row.goal_difference}` : row.goal_difference}</td>
-                  <td><strong>{row.points}</strong></td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
+          {tournament.divisions.map((div) => (
+            <div key={div.division} className="league-block">
+              <h3>{div.name}</h3>
+              <table className="league-table">
+                <thead>
+                  <tr>
+                    <th></th><th>Team</th><th>P</th><th>W</th><th>D</th><th>L</th>
+                    <th>GF</th><th>GA</th><th>GD</th><th>Pts</th>
+                    <th>Tactics</th><th>Mind</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {div.table.map((row) => (
+                    <tr
+                      key={row.team_id}
+                      className={`${row.is_user ? "user-row" : ""} ${zone(div.division, row, div.table.length)}`}
+                    >
+                      <td className="muted">{row.position}</td>
+                      <td><KitSwatch kit={kitOf(row.team_id)} />{row.name}</td>
+                      <td>{row.played}</td>
+                      <td>{row.won}</td>
+                      <td>{row.drawn}</td>
+                      <td>{row.lost}</td>
+                      <td>{row.goals_for}</td>
+                      <td>{row.goals_against}</td>
+                      <td>{row.goal_difference > 0 ? `+${row.goal_difference}` : row.goal_difference}</td>
+                      <td><strong>{row.points}</strong></td>
+                      <td className="muted" title={teamById.get(row.team_id)?.tactics_how}>
+                        {teamById.get(row.team_id)?.tactics_label}
+                      </td>
+                      <td className="muted" title={teamById.get(row.team_id)?.mind_how}>
+                        {teamById.get(row.team_id)?.mind_label}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          ))}
+          <p className="muted zone-key">
+            <span className="zone-up key">up</span>{" "}
+            <span className="zone-down key">down</span>{" "}
+            <span className="zone-vary key">tactics changed by the search after the season</span>
+          </p>
         </section>
 
         <section>
           <h3>Matchday {day}</h3>
-          <ul className="fixture-list">
-            {dayFixtures.map((f) => (
-              <li
-                key={`${f.home_id}-${f.away_id}`}
-                className={f.involves_user ? "user-fixture" : ""}
-              >
-                <span className="fx-home">{f.home_name}</span>
-                <span className={f.live ? "fx-score fx-live" : "fx-score"}>
-                  {f.played || f.live
-                    ? `${f.home_goals} – ${f.away_goals}`
-                    : "v"}
-                </span>
-                <span className="fx-away">{f.away_name}</span>
-              </li>
-            ))}
-          </ul>
+          {byLeague(dayFixtures).map((group) => (
+            <div key={group.division}>
+              <h4 className="league-label">{leagueName(group.division)}</h4>
+              <ul className="fixture-list">
+                {group.fixtures.map((f) => (
+                  <li
+                    key={`${f.home_id}-${f.away_id}`}
+                    className={f.involves_user ? "user-fixture" : ""}
+                  >
+                    <span className="fx-home">{f.home_name}<KitSwatch kit={kitOf(f.home_id)} /></span>
+                    <span className={f.live ? "fx-score fx-live" : "fx-score"}>
+                      {f.played || f.live
+                        ? `${f.home_goals} – ${f.away_goals}`
+                        : "v"}
+                    </span>
+                    <span className="fx-away"><KitSwatch kit={kitOf(f.away_id)} />{f.away_name}</span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          ))}
 
           <h3>Results</h3>
           {playedDays.length === 0 ? (
             <p className="muted">No matches played yet.</p>
           ) : (
             <div className="results-history">
-              {playedDays.map((md) => (
-                <div key={md} className="result-day">
-                  <h4>Matchday {md}</h4>
+              {playedDays.map((md, i) => (
+                <details key={`${tournament.season}-${md}`} className="result-day" open={i === 0}>
+                  <summary>Matchday {md}</summary>
                   <ul className="fixture-list">
                     {tournament.fixtures
                       .filter((f) => f.matchday === md && f.played)
+                      .sort((a, b) => a.division - b.division)
                       .map((f) => {
                         const key = `${f.home_id}-${f.away_id}`;
                         const open = expanded === key;
@@ -297,7 +343,10 @@ export function TournamentPanel({
                               onClick={() => setExpanded(open ? null : key)}
                               title={f.stats ? "Show match stats" : "No stats recorded"}
                             >
-                              <span className="fx-home">{f.home_name}</span>
+                              <span className="fx-home">
+                                <span className="league-tag">L{f.division}</span>
+                                {f.home_name}
+                              </span>
                               <span className="fx-score">
                                 {f.home_goals} – {f.away_goals}
                               </span>
@@ -313,11 +362,11 @@ export function TournamentPanel({
                                   </tr>
                                 </thead>
                                 <tbody>
-                                  {STAT_ROWS.map((row) => (
-                                    <tr key={row.key}>
-                                      <td>{row.render(f.stats!.home)}</td>
+                                  {buildRows(f.stats!.home, f.stats!.away).map((row) => (
+                                    <tr key={row.label} className={row.sub ? "stats-sub" : undefined}>
+                                      <td>{row.home}{row.percent ? "%" : ""}</td>
                                       <th>{row.label}</th>
-                                      <td>{row.render(f.stats!.away)}</td>
+                                      <td>{row.away}{row.percent ? "%" : ""}</td>
                                     </tr>
                                   ))}
                                 </tbody>
@@ -330,41 +379,14 @@ export function TournamentPanel({
                         );
                       })}
                   </ul>
-                </div>
+                </details>
               ))}
             </div>
           )}
 
-          <h3>Tactical profiles</h3>
-          <table className="profile-table">
-            <thead>
-              <tr>
-                <th>Team</th>
-                {PROFILE.map((p) => (
-                  <th key={p.key} title={p.title}>{p.label}</th>
-                ))}
-                <th>Shape</th>
-              </tr>
-            </thead>
-            <tbody>
-              {tournament.teams.map((t) => (
-                <tr key={t.team_id} className={t.is_user ? "user-row" : ""}>
-                  <td>{t.name}</td>
-                  {PROFILE.map((p) => {
-                    const v = t.tactics[p.key] as number;
-                    return (
-                      <td key={p.key} className={`bias-${tone(v)}`}>
-                        {v.toFixed(2)}
-                      </td>
-                    );
-                  })}
-                  <td className="muted">{t.tactics.formation}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
         </section>
       </div>
+      )}
     </div>
   );
 }

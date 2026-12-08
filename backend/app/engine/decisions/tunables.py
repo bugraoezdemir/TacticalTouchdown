@@ -331,4 +331,10 @@ def tempo_bias(player, team) -> float:
         if player.bias_tempo is not None
         else team.tactics.tempo
     )
-    return float(min(TACTIC_BIAS_MAX, max(TACTIC_BIAS_MIN, value)))
+    value = float(min(TACTIC_BIAS_MAX, max(TACTIC_BIAS_MIN, value)))
+    if value < 1.0:
+        from . import commit
+        if commit.committed(team):
+            # The gap is there: a patient side goes at 1 / Tempo (commit.py).
+            return 1.0 / value
+    return value

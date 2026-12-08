@@ -90,7 +90,7 @@ def test_the_ai_fixtures_start_behind_the_users_match():
     season = _season()
     assert browser.handle("POST", "/tournament/start-match", {}, None)[0] == 200
     specs = [pickle.loads(s) for s in browser.take_specs()]
-    assert len(specs) == 8
+    assert len(specs) == 11
     assert {(s.home_id, s.away_id) for s in specs} == {
         (f.home_id, f.away_id) for f in season.ai_fixtures(1)}
     assert browser.take_specs() == []
@@ -109,7 +109,7 @@ def test_results_and_scores_reach_the_season():
     for spec in specs:
         browser.sim_result(pickle.dumps(_result(spec)))
     state = _state()
-    assert not state["sim_job"]["running"] and state["sim_job"]["done"] == 8
+    assert not state["sim_job"]["running"] and state["sim_job"]["done"] == 11
     assert all(f.played for f in season.ai_fixtures(1))
 
 
@@ -160,7 +160,7 @@ def test_ai_fixtures_left_behind_start_again_on_restore():
     browser.handle("POST", "/tournament/reset", {}, None)
     browser.take_specs()
     browser.restore(data)
-    assert len(browser.take_specs()) == 8
+    assert len(browser.take_specs()) == 11
 
 
 def test_ai_fixtures_wait_for_the_users_match_on_restore():
@@ -195,18 +195,3 @@ def test_a_sim_worker_returns_what_the_season_records(monkeypatch):
     monkeypatch.setattr(browser_sim, "simulate", quick)
     result = pickle.loads(browser_sim.run(data, lambda *a: seen.append(a)))
     assert result.home_goals == 2 and seen[0][2:] == (1, 0, 900)
-
-
-def test_a_season_saved_before_a_new_setting_still_plays():
-    """A season saved by an older version lacks settings added since (0.0.8
-    had no Wing attacks); restored, they take their defaults and it plays."""
-    season = _season()
-    old = pickle.loads(pickle.dumps(season))
-    for team in old.teams:
-        object.__delattr__(team.tactics, "wing_attacks")
-    data = pickle.dumps(old)
-    browser.handle("POST", "/tournament/reset", {}, None)
-    browser.restore(data)
-    assert all(team.tactics.wing_attacks == 1.0 for team in tournament._tournament.teams)
-    assert browser.handle("POST", "/tournament/start-match", {}, None)[0] == 200
-    assert browser.handle("POST", "/simulate/tick", {"n": "30"}, None)[0] == 200

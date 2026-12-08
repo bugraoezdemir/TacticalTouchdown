@@ -49,6 +49,12 @@ class Ball:
     # touch is what sent it away from him.
     no_capture_id: int | None = None
     no_capture_until: int = -1
+    # The taker of a restart (throw-in, corner, goal kick, kick-off, free
+    # kick) and its kind: he may not play the ball a second time before
+    # another player has touched it (physics.RESTART_LAW). None once someone
+    # else has touched it.
+    restart_taker_id: int | None = None
+    restart_kind: str | None = None
     # Where and when it was last struck: an opponent close by has no time to
     # react for KICK_LOCKOUT_TICKS and can only block it (physics).
     struck_from: "np.ndarray | None" = None
@@ -56,6 +62,9 @@ class Ball:
     # spot of a ball into space. He decides how fast to get there.
     pass_target: "np.ndarray | None" = None
     struck_tick: int = -1
+    # The struck ball's velocity minus the one the kicker meant (execution error, a first touch): what a runner who
+    # called for this pass could not expect (perception.py). None for a touch with no meaning.
+    struck_error: "np.ndarray | None" = None
     # Height above the pitch (m) and vertical speed (m/tick, up positive).
     # Both 0 for a ball on the ground; see ball_flight.
     height: float = 0.0
@@ -65,6 +74,13 @@ class Ball:
     curl: float = 0.0
     # The ball in flight is a cross (counted when a teammate collects it).
     is_cross: bool = False
+    # For the counts that follow a cross and a run (TeamStats): the side that
+    # last crossed and when, cleared by the next pass; whether the shot in
+    # flight followed that cross; whether the pass in flight is to a runner.
+    cross_team_id: int | None = None
+    cross_tick: int = -1
+    shot_from_cross: bool = False
+    to_runner: bool = False
 
     def ground(self) -> None:
         """Put it on the ground: at a player's feet or on a restart spot."""
@@ -112,10 +128,20 @@ class Player:
     leap_y: float = 0.0
     # The man he marked last tick; see off_ball.STICKY_MARKS.
     marking_id: int | None = None
+    # The way his body faces, a unit vector (kinematics.FACING): he runs
+    # freely and kicks only around it, and turning it takes time.
+    facing: "np.ndarray | None" = None
     # Consecutive ticks he has chosen to hold the ball. Updated in APPLY, read
     # by the next tick's decision: holding is a short wait for something to
     # open up, and its value decays the longer it goes on.
     hold_ticks: int = 0
+    # The kick he is turning to play (on_ball.TURN_COMMIT): (kind, recipient,
+    # target, lofted, cross, tick), set in APPLY on a hold to face it. The next
+    # decision sticks to it, so he plays what he turned for.
+    turn_aim: "tuple | None" = None
+    # His last dribble: (unit direction, tick), set in APPLY (on_ball.DRIBBLE_STICK);
+    # None after any other on-ball action.
+    dribble_heading: "tuple | None" = None
     # The spot he was heading for last tick. Under inertia its change is how
     # fast his target is MOVING (a marker's spot moves with his man), which the
     # steering matches instead of braking to stop on a moving point.
@@ -129,6 +155,16 @@ class Player:
     # How high it was when he met it. Above CONTROL_HEIGHT it is a header: it
     # can only be played first time, and with a header's pace.
     first_touch_height: float = 0.0
+    # How far he carries forward what he saw a moment ago (perception.py, 0 .. 1; with GameState.reaction on):
+    # an attribute, the same for every player for now (2026-12-02, Workplan 1.15).
+    anticipation: float = 1.0
+    # How hard he has been pushed lately (push.py, FB_PUSH): the speed the
+    # contacts knocked into him, m/tick, fading each tick. A carrier whose
+    # load reaches PUSH_RELEASE is pushed off the ball.
+    push_load: float = 0.0
+    # What he has learned and his innate traits (learning.PlayerProfile), when
+    # he belongs to a squad that learns; None plays the engine's judgement.
+    profile: object | None = None
     # Per-player tactical bias. None means "inherit the team setting"; a float
     # is a direct multiplier on that action's utility. These are a PREFERENCE,
     # not a frequency: the engine takes an argmax over P x V x C rather than
@@ -154,6 +190,11 @@ class Player:
     bias_press_aggression: float | None = None
     bias_man_marking: float | None = None
     bias_wing_attacks: float | None = None
+    # His own mind (decisions/mind.py), for when players get one each; None = his captain's.
+    mind: object | None = None
+    # The values of a split mind where he stands now, and the tick they are for.
+    mind_now: object | None = None
+    mind_at: int = -1
 
 
 @dataclass(slots=True)
@@ -172,6 +213,17 @@ class TeamTactics:
     # formations.apply_formation; see that module for why it is a name and not
     # a resolved slot list.
     formation: str = "4-4-2"
+    # The user's own stations for some slots of `formation` (custom
+    # formations, the Team page): ((slot, x, y), ...) in the formation's own
+    # coordinates -- attacking right, before depth, breadth and compactness,
+    # so the sliders still act on a custom shape. Each slot keeps its role.
+    # A tuple, so a copied TeamTactics never shares it. Cleared whenever the
+    # formation changes: the slots belong to that shape.
+    custom_slots: tuple = ()
+    # The user's runs (the Team page's arrows): ((slot, dx, dy), ...), metres
+    # from the player's station, attacking right. A preference, not an order
+    # (decisions/runs.py). Cleared with custom_slots when the formation changes.
+    custom_runs: tuple = ()
     # Defensive pressing. Pulls the pursuit lambda toward 0 (go at the ball)
     # and away from 1 (align with its trajectory), and shrinks the margin by
     # which a teammate must beat you before you leave a contest to them.
@@ -183,6 +235,11 @@ class TeamTactics:
     # outfield station moves toward the opponent goal; below it the team sits
     # deeper. Applied by formations.apply_formation.
     offensiveness: float = 1.0
+    # Depth by phase (depth.py): how high the team defends -- the back line,
+    # the block, and from where anyone steps out to the carrier -- and how high
+    # the shape pushes while it has the ball. Neutral 1.0 is the game as it was.
+    defensive_depth: float = 1.0
+    offensive_depth: float = 1.0
     # Direct pass: which FLAVOUR of pass is preferred, not how often to pass.
     # Above 1.0 favours passes that do not make the receiver run; below it,
     # passes that do (on_ball.direct_factor). The Pass slider governs
@@ -259,6 +316,17 @@ class TeamTactics:
         }.get(action, 1.0)
 
 
+@dataclass(frozen=True, slots=True)
+class Kit:
+    """What a side wears: a shirt colour, a second colour, and how the second
+    shows -- "plain" (the trim, a ring round the shirt), "stripe" (a band down
+    the middle) or "halves" (half the shirt). Colours are "#rrggbb". Picked per
+    match by kits.match_kits so the two sides never look alike."""
+    shirt: str = "#42a5f5"
+    trim: str = "#1565c0"
+    pattern: str = "plain"
+
+
 @dataclass(slots=True)
 class Team:
     team_id: int
@@ -266,6 +334,23 @@ class Team:
     players: list[Player]
     direction: int  # +1 = attacking rightward to x=105; -1 = attacking leftward to x=0
     tactics: TeamTactics = field(default_factory=TeamTactics)
+    # The commit moment (decisions.commit): ticks the Tempo brakes stay off,
+    # and the ball's x where it began.
+    commit_ticks: int = 0
+    commit_from_x: float = 0.0
+    commit_rest: int = 0     # ticks on the ball before the next commit
+    kit: Kit = field(default_factory=Kit)
+    # How this side judges and chooses (decisions/mind.py): the captain's mind,
+    # used by every player without one of his own. None = the engine's own.
+    mind: object | None = None
+    # For the side's own decisions with a split mind: its values where the ball is.
+    mind_now: object | None = None
+    mind_at: int = -1
+    # The moment (mind.begin_tick): does the side have the ball, and the tick it
+    # last won or lost it in open play (long ago after a restart).
+    in_possession: bool = False
+    won_tick: int = -1_000_000
+    lost_tick: int = -1_000_000
 
 
 @dataclass(slots=True)
@@ -285,10 +370,21 @@ class TeamStats:
     happen, rather than derived afterwards from the event log, which only keeps
     the last 40 entries."""
     possession_ticks: int = 0
+    # The same ticks by where the ball was, from this side's point of view:
+    # own half + opponent half = possession_ticks; the final third is the
+    # part of the opponent half nearest his goal.
+    possession_own_half_ticks: int = 0
+    possession_opp_half_ticks: int = 0
+    possession_final_third_ticks: int = 0
     passes: int = 0
     passes_completed: int = 0
+    # Passes of the OTHER side this side cut out.
+    interceptions: int = 0
     shots: int = 0
+    # By what happened to the shot (shot_stats): on + blocked + off = shots.
     shots_on_target: int = 0
+    shots_blocked: int = 0
+    shots_off_target: int = 0
     goals: int = 0
     corners: int = 0
     throw_ins: int = 0
@@ -297,6 +393,15 @@ class TeamStats:
     saves: int = 0
     crosses: int = 0
     crosses_completed: int = 0
+    # Shots within CROSS_SHOT_TICKS of our cross being struck, and the goals
+    # among them.
+    cross_shots: int = 0
+    cross_goals: int = 0
+    # Runs called (runs.set_runner_runs), passes played to a player on a
+    # called run, and those of them a teammate collected.
+    runs: int = 0
+    run_passes: int = 0
+    run_passes_completed: int = 0
 
 
 @dataclass(slots=True)
@@ -405,6 +510,64 @@ class GameState:
     # distributes. Distinct from restart_pause: play continues normally
     # everywhere else on the pitch.
     gk_hold_ticks: int = 0
+    # A goal kick or throw-in being set up on the run (restart_runs): the
+    # taker going to the ball, everyone else to his place; play is on once
+    # the taker has it. None in open play.
+    restart_setup: object | None = None
+    # Whose ball it is, by its owner or else its last toucher (mind.begin_tick).
+    possession_team_id: int | None = None
+    # (kind, ticks it took, forced) per restart taken that way -- measurement.
+    restart_waits: list = field(default_factory=list)
+    # The rules of 2026-12-02 (the user; off unless a match is built with them, e.g. arena FB_RULES_RESTART /
+    # FB_RULES_END): rules_restart -- free kicks (offside) and corners are set up on the run like throw-ins, the
+    # opponents keep restart_runs.keep_m(kind) from the ball (9.15 m; 3 m at a throw-in) and the ball is played only
+    # once none is inside it and after RESTART_PREP_TICKS; rules_end -- a half ends only when the ball is outside both
+    # final thirds and no shot is in flight (at most END_WAIT_MAX_TICKS late).
+    rules_restart: bool = False
+    rules_end: bool = False
+    # One pass formula (2026-12-03, the user: "the goal here is to make through ball learnable by the engine just as a
+    # highly valuable pass without naming it through ball"; arena FB_ONE_PASS): every pass to a team-mate is worth
+    # pass_worth x the better of (the ball where it lands, the chance its receiver has from there) x penetration x
+    # goal-side; no through-ball class in the value (on_ball._score). Off: the old split.
+    one_pass: bool = False
+    # Headers, volleys and the keeper's high ball (2026-12-03, the user: "Most headers against floating balls would
+    # be quite slow and easy for the gk"; "a volley is only possible when the ball is around waist high or lower";
+    # arena FB_AERIAL): a header leaves at HEAD_DRIVE plus HEAD_REBOUND of the pace coming at his head (a glance
+    # keeps the ball's own pace), and its chance is judged at that pace; a first-time strike with the foot only up to
+    # VOLLEY_HEIGHT; a keeper comes for a high ball in his area whenever he gets there no later than an attacker.
+    aerial: bool = False
+    # The woodwork (2026-12-08; the user: "ball can bounce off the post sometimes?"; arena FB_WOODWORK): the posts and
+    # the bar are round (POST_RADIUS) and stop the ball (physics._woodwork): it comes off them at WOODWORK_RESTITUTION
+    # of its pace into the wood, loose; off the inside of a post or the underside of the bar it can still go in.
+    woodwork: bool = False
+    # The new pass decision (2026-12-05, Workplan 10.30; the user: lane and reception "seem to conflate intercepting
+    # defenders in two separate settings"; "what is learnt is the sweet spot between the pass speed and the optimal
+    # distance"; arena FB_PASS_RACE): a pass to a team-mate's chance is ONE race along the whole path of the ball
+    # (on_ball._pass_race) with the defenders' guess on top; its pace and spot are searched together
+    # (candidates.PASS_RACE_*); its worth is read where and when he takes it (on_ball._worth_at_reception).
+    pass_race: bool = False
+    # The side that plays the OLD pass decision when pass_race is on (its team_id; 0 = none): the yardstick of
+    # 2026-12-06 (the user: "implement a new yardstick to compare against"), the engine on the old decision.
+    pass_race_old_team: int = 0
+    # How many ticks the first half ran past its time (rules_end), so the second half runs its full length.
+    half_over: int = 0
+    # Reaction time (2026-12-02, Workplan 1.15; perception.py; arena FB_REACTION): players decide on the others and
+    # the ball as they were a moment ago, carried forward by their anticipation. `seen` is the short history
+    # (tick, [(x, y, vx, vy) per player], (x, y, vx, vy, height, vz) of the ball, owner id).
+    reaction: bool = False
+    seen: list = field(default_factory=list)
+    # The delays in ticks (2026-12-03, the user: "Should we try a reaction time of 0.2"): the other players' and the
+    # ball's; at most perception.KEEP - 1. The defaults are the first model's (0.5 s and 0.27 s).
+    react_player_ticks: int = 15
+    react_ball_ticks: int = 8
+    # Who is pushing whom on purpose this tick (decisions.push_intent):
+    # {pusher id: pushed id}, set in APPLY before the bodies are resolved.
+    push_intents: dict = field(default_factory=dict)
+    # Learning (learning.py): through balls in flight awaiting their outcome,
+    # and the settled ones; a training game (more curiosity) or a match.
+    learn_open: list = field(default_factory=list)
+    learn_done: list = field(default_factory=list)
+    training: bool = False
     home_score: int = 0
     away_score: int = 0
     stats: "MatchStats" = field(default_factory=lambda: MatchStats())
@@ -416,6 +579,10 @@ class GameState:
     # (decisions.shape_call). Written in APPLY only.
     shape_calls: dict = field(default_factory=dict)
     shape_calls_waiting: dict = field(default_factory=dict)
+    # The shot being followed until its outcome is known (shot_stats.ShotWatch).
+    shot_watch: object | None = None
+    # Adapting in the game (decisions/adapt.py): the chains and every player's weights.
+    adapt: object | None = None
 
     def add_event(
         self,

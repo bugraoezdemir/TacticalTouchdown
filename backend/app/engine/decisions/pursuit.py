@@ -24,6 +24,7 @@ prediction", and it is derived from three things:
                               bad bet (lowers lam)
 """
 from __future__ import annotations
+from ..ball_physics import nominal_pass_speeds as _nps
 
 import math
 import os
@@ -31,6 +32,7 @@ from typing import Sequence
 
 import numpy as np
 
+from . import mind as _mind
 from ..constants import (
     COME_TO_BALL_MARGIN,
     PRESSING_LAMBDA_WEIGHT,
@@ -133,7 +135,7 @@ def opponent_outlets(state: GameState, carrier: Player) -> float:
         if far:
             pts = np.array([m.pos for m in far])
             gaps = np.hypot(pts[:, 0] - carrier.pos[0], pts[:, 1] - carrier.pos[1])
-            paces = np.array([nominal_pass_speed(BALL_FRICTION_COEFF, float(g)) for g in gaps])
+            paces = _nps(BALL_FRICTION_COEFF, gaps)
             lanes = route_survival_many(carrier.pos, pts, paces, BALL_FRICTION_COEFF,
                                         state.opponents_of(carrier.team_id))
             open_count = float(np.sum(lanes > 0.5))
@@ -177,6 +179,7 @@ def ball_intercept_point(
     height: float = 0.0,
     vz: float = 0.0,
     reach: float = 0.0,
+    in_pitch: bool = False,
 ) -> tuple[np.ndarray, float]:
     """Earliest point on the ball's own trajectory the chaser can reach.
 
@@ -204,12 +207,25 @@ def ball_intercept_point(
         )
         ts = np.arange(1, max_ticks + 1, dtype=float)
         up = GK_REACH_HEIGHT if chaser.position == "GK" else HEADER_HEIGHT
+        if in_pitch and _first_in_pitch_on():
+            low = (hs <= up) if chaser.position == "GK" else within_reach(height, hs, up)
+            i = _first_in_pitch_rust(chaser, path, ts, reach, np.ascontiguousarray(low, dtype=bool))
+            return path[i].copy(), float(ts[i])
+        if not in_pitch and _first_reach_on():
+            low = (hs <= up) if chaser.position == "GK" else within_reach(height, hs, up)
+            i = _first_reach(chaser, path, ts, reach, np.ascontiguousarray(low, dtype=bool))
+            if i >= 0:
+                return path[i].copy(), float(ts[i])
+            return path[-1].copy(), float(max_ticks)
         if kinematics.INERTIA:
-            need = reach_ticks(chaser.pos, chaser.velocity, chaser.speed, path, reach)
+            need = reach_ticks(chaser.pos, chaser.velocity, chaser.speed, path, reach,
+                               facing=kinematics.face_of(chaser))
         else:
             need = np.maximum(0.0, np.hypot(path[:, 0] - chaser.pos[0], path[:, 1] - chaser.pos[1])
                               - reach) / chaser.speed
         low = (hs <= up) if chaser.position == "GK" else within_reach(height, hs, up)
+        if in_pitch:
+            return _first_in_pitch(path, np.where(low, need, np.inf), ts)
         ok = np.nonzero((need <= ts) & low)[0]
         if ok.size:
             i = int(ok[0])
@@ -232,11 +248,24 @@ def ball_intercept_point(
         key = ("roll", float(ball_pos[0]), float(ball_pos[1]), float(ball_velocity[0]),
                float(ball_velocity[1]), friction, max_ticks)
         path = _shared_path(key, build)
-        need = reach_ticks(chaser.pos, chaser.velocity, chaser.speed, path, reach)
-        ok = np.nonzero(need <= ts)[0]
-        if ok.size:
-            i = int(ok[0])
+        if in_pitch and _first_in_pitch_on():
+            i = _first_in_pitch_rust(chaser, path, ts, reach, None)
             return path[i].copy(), float(ts[i])
+        if not in_pitch and _first_reach_on():
+            i = _first_reach(chaser, path, ts, reach, None)
+            if i >= 0:
+                return path[i].copy(), float(ts[i])
+            need = None
+        else:
+            need = reach_ticks(chaser.pos, chaser.velocity, chaser.speed, path, reach,
+                               facing=kinematics.face_of(chaser))
+        if need is not None:
+            if in_pitch:
+                return _first_in_pitch(path, need, ts)
+            ok = np.nonzero(need <= ts)[0]
+            if ok.size:
+                i = int(ok[0])
+                return path[i].copy(), float(ts[i])
     else:
         for t in range(1, max_ticks + 1):
             travelled = travel_distance(speed, friction, t)
@@ -251,6 +280,37 @@ def ball_intercept_point(
     rest = carry_distance(speed, friction)
     end = ball_pos + direction * rest
     return end, float(max_ticks)
+
+
+# Meet the ball only on the pitch (FB_IN_PITCH_MEET): the path stops at the
+# line, and a ball he cannot reach in time is cut off at the in-play point he
+# is least late for -- not chased to where it comes to rest, which is past the
+# line (clamped, the corner flag: a runner sprinted along the touchline to
+# meet a pass where it went out). Off: the old search and resting-place
+# fallback, and the receiver's meeting point found at reach 0.
+IN_PITCH_MEET = __import__("os").environ.get("FB_IN_PITCH_MEET", "1") != "0"
+
+
+def _first_in_pitch(path: np.ndarray, need: np.ndarray, ts: np.ndarray) -> tuple[np.ndarray, float]:
+    """The earliest in-play point of `path` he reaches in time (`need` <=
+    `ts`); failing that, the in-play one he is least late for."""
+    from ..constants import PITCH_LENGTH, PITCH_WIDTH
+
+    inside = ((path[:, 0] >= 0.0) & (path[:, 0] <= PITCH_LENGTH)
+              & (path[:, 1] >= 0.0) & (path[:, 1] <= PITCH_WIDTH))
+    out = np.nonzero(~inside)[0]
+    n = int(out[0]) if out.size else len(path)
+    if n == 0:
+        return path[0].copy(), float(ts[0])
+    ok = np.nonzero(need[:n] <= ts[:n])[0]
+    if ok.size:
+        i = int(ok[0])
+        return path[i].copy(), float(ts[i])
+    late = need[:n] - ts[:n]
+    if not np.isfinite(late).any():
+        return path[n - 1].copy(), float(ts[n - 1])
+    i = int(np.argmin(late))
+    return path[i].copy(), float(ts[i])
 
 
 def closing_on_path(
@@ -297,8 +357,10 @@ def closing_on_path(
     V = np.array([o.velocity for o in outfield])
     S = np.array([o.speed for o in outfield])
     ctrl = np.array([control_radius(o) for o in outfield])
-    need = reach_ticks(P[None, :, :], V[None, :, :], S[None, :], path[:, None, :], ctrl[None, :])
-    close = need <= ts[:, None] * (1.0 + COME_TO_BALL_MARGIN)
+    F = kinematics.faces_of(outfield)
+    need = reach_ticks(P[None, :, :], V[None, :, :], S[None, :], path[:, None, :], ctrl[None, :],
+                       facing=None if F is None else F[None, :, :])
+    close = need <= ts[:, None] * (1.0 + _mind.cur.COME_TO_BALL_MARGIN)
     if low is not None:
         close &= low
     return bool(close[from_tick - 1:].any())
@@ -362,6 +424,20 @@ def space_quality(
     return float(min(1.0, nearest / radius))
 
 
+def values_spaces(points: np.ndarray, goal_x: float, opponents: Sequence[Player],
+                  radius: float = SPACE_RADIUS) -> tuple[np.ndarray, np.ndarray]:
+    """value.position_value and space_quality for many points: one Rust call (fb_core value_space, bit for bit),
+    else Python point by point."""
+    pts = np.ascontiguousarray(points, dtype=float).reshape(-1, 2)
+    if kinematics._rust is not None and hasattr(kinematics._rust, "value_space"):
+        opp = np.array([o.pos for o in opponents], dtype=float).reshape(-1, 2)
+        v, s = kinematics._rust.value_space(pts, float(goal_x), opp, float(radius))
+        return np.asarray(v), np.asarray(s)
+    from .value import position_value
+    return (np.array([position_value(p, goal_x) for p in pts]),
+            np.array([space_quality(p, opponents, radius) for p in pts]))
+
+
 def _on_pitch(point: "np.ndarray") -> bool:
     """A meeting point off the pitch is not a meeting point.
 
@@ -387,6 +463,7 @@ def best_meeting_point(
     max_ticks: int = 120,
     height: float = 0.0,
     vz: float = 0.0,
+    receiver_of_pass: bool = False,
 ) -> tuple[np.ndarray, float]:
     """Where along the ball's path this player should meet it.
 
@@ -407,8 +484,16 @@ def best_meeting_point(
     from ..ball_physics import travel_distance
     from .value import position_value
 
+    reach = 0.0
+    if IN_PITCH_MEET and __import__("os").environ.get("FB_MEET_REACH", "0") != "0":
+        from .interception import control_radius
+        # The same reach the passer's plan gives him (on_ball's reception
+        # race): at 0 he had to put his body on the ball's line, and a ball
+        # crossing in front of him was "his" only at the touchline.
+        reach = control_radius(receiver)
     earliest = ball_intercept_point(
-        ball_pos, ball_velocity, friction, receiver, max_ticks, height, vz
+        ball_pos, ball_velocity, friction, receiver, max_ticks, height, vz, reach=reach,
+        in_pitch=IN_PITCH_MEET and receiver_of_pass,
     )
     speed = math.hypot(float(ball_velocity[0]), float(ball_velocity[1]))
     if speed < 1e-9 or receiver.speed <= 1e-9 or airborne(height, vz):
@@ -425,11 +510,22 @@ def best_meeting_point(
     # each one dominated the whole engine; the ball moves under a metre per
     # tick, so a stride costs nothing in fidelity.
     horizon = min(max_ticks, int(early_tick) + WAIT_HORIZON_TICKS)
-    for t in range(int(early_tick) + WAIT_STRIDE_TICKS, horizon + 1, WAIT_STRIDE_TICKS):
-        travelled = travel_distance(speed, friction, t)
-        x = float(ball_pos[0]) + float(direction[0]) * travelled
-        y = float(ball_pos[1]) + float(direction[1]) * travelled
-        mine = _ticks(receiver, x, y)
+    # Every sample at once (the same sums; his times in one reach call).
+    samples = list(range(int(early_tick) + WAIT_STRIDE_TICKS, horizon + 1, WAIT_STRIDE_TICKS))
+    if not samples:
+        return best_point, best_tick
+    T = np.array(samples, dtype=float)
+    if friction <= 1e-9:
+        travelled_all = speed * T
+    else:
+        from ..ball_physics import carry_distance
+        travelled_all = np.minimum(np.maximum(0.0, speed * T - friction * T * (T + 1.0) / 2.0),
+                                   carry_distance(speed, friction))
+    xs = float(ball_pos[0]) + float(direction[0]) * travelled_all
+    ys = float(ball_pos[1]) + float(direction[1]) * travelled_all
+    mine_all = _ticks_many(receiver, xs, ys, reach)
+    for k, t in enumerate(samples):
+        x, y, mine = float(xs[k]), float(ys[k]), float(mine_all[k])
         if mine > t:
             continue  # cannot get there in time
 
@@ -463,6 +559,20 @@ def _comfortably_ours(
     # The same opponent and the same point on the ball's path come up for each
     # teammate weighing whether to let the ball run: worked out once a tick.
     cache = tick_cache.get()
+    if kinematics.INERTIA:
+        # Every opponent at once (one reach call, the same solver as _ticks).
+        movers = [o for o in opponents if o.speed > 1e-9]
+        if not movers:
+            return True
+        key = ("opp_ticks_all", x, y, tuple(o.player_id for o in movers))
+        theirs = None if cache is None else cache.get(key)
+        if theirs is None:
+            theirs = np.asarray(kinematics._reach_ticks_core(
+                np.array([o.pos for o in movers], float), np.array([o.velocity for o in movers], float),
+                np.array([o.speed for o in movers], float), np.array([x, y]), np.zeros(len(movers))), float)
+            if cache is not None:
+                cache[key] = theirs
+        return not bool(np.any(theirs <= my_ticks + _mind.cur.WAIT_SAFETY_TICKS))
     for opponent in opponents:
         if opponent.speed <= 1e-9:
             continue
@@ -473,14 +583,72 @@ def _comfortably_ours(
             theirs = cache.get(key)
             if theirs is None:
                 theirs = cache[key] = _ticks(opponent, x, y)
-        if theirs <= my_ticks + WAIT_SAFETY_TICKS:
+        if theirs <= my_ticks + _mind.cur.WAIT_SAFETY_TICKS:
             return False
     return True
 
 
-def _ticks(player: Player, x: float, y: float) -> float:
-    """Ticks for `player` to reach (x, y): from his actual motion under
-    inertia, else the old straight line at top speed."""
+# The earliest meeting point found in Rust, stopping at the first (fb_core first_reach, 2026-11-17, speed).
+FIRST_REACH_RUST = __import__("os").environ.get("FB_FIRST_REACH_RUST", "1") != "0"
+
+
+def _first_reach_on() -> bool:
+    return (FIRST_REACH_RUST and kinematics.INERTIA and kinematics.GRIP and kinematics._rust is not None
+            and hasattr(kinematics._rust, "first_reach"))
+
+
+def _first_reach(chaser: Player, path: np.ndarray, ts: np.ndarray, reach: float, ok) -> int:
+    """The first i where reach_ticks(chaser, path[i], reach) <= ts[i] (and ok[i]), as reach_ticks prices it; -1."""
+    if not kinematics._grip_flat:
+        kinematics.grip_table()
+    f = kinematics.face_of(chaser)
+    return int(kinematics._rust.first_reach(
+        [float(chaser.pos[0]), float(chaser.pos[1]), float(chaser.velocity[0]), float(chaser.velocity[1]),
+         float(chaser.speed)], float(reach), None if f is None else (float(f[0]), float(f[1])),
+        np.ascontiguousarray(path, dtype=float), ts, ok, True))
+
+
+def _first_in_pitch_on() -> bool:
+    return _first_reach_on() and hasattr(kinematics._rust, "first_in_pitch")
+
+
+def _first_in_pitch_rust(chaser: Player, path: np.ndarray, ts: np.ndarray, reach: float, ok) -> int:
+    """_first_in_pitch with his reach times worked out in Rust, stopping at the first in time (fb_core)."""
+    from ..constants import PITCH_LENGTH, PITCH_WIDTH
+
+    if not kinematics._grip_flat:
+        kinematics.grip_table()
+    f = kinematics.face_of(chaser)
+    return int(kinematics._rust.first_in_pitch(
+        [float(chaser.pos[0]), float(chaser.pos[1]), float(chaser.velocity[0]), float(chaser.velocity[1]),
+         float(chaser.speed)], float(reach), None if f is None else (float(f[0]), float(f[1])),
+        np.ascontiguousarray(path, dtype=float), ts, ok, True, float(PITCH_LENGTH), float(PITCH_WIDTH)))
+
+
+def _ticks_many(player: Player, xs: np.ndarray, ys: np.ndarray, reach: float = 0.0) -> np.ndarray:
+    """_ticks to many points at once, one reach call (the same solver per point)."""
+    if not kinematics.INERTIA:
+        return np.array([_ticks(player, float(x), float(y), reach) for x, y in zip(xs, ys)])
+    pts = np.stack([np.asarray(xs, float), np.asarray(ys, float)], axis=1)
+    n = len(pts)
+    if reach > 0.0:
+        f = kinematics.face_of(player)
+        if f is not None:
+            return np.asarray(reach_ticks(np.repeat(player.pos[None, :], n, 0), np.repeat(player.velocity[None, :], n, 0),
+                                          np.full(n, float(player.speed)), pts, np.full(n, float(reach)),
+                                          facing=np.repeat(np.asarray(f, float)[None, :], n, 0)), float).reshape(n)
+        return np.asarray(reach_ticks(player.pos, player.velocity, float(player.speed), pts, float(reach)), float).reshape(n)
+    return np.asarray(kinematics._reach_ticks_core(np.repeat(player.pos[None, :], n, 0),
+                                                   np.repeat(player.velocity[None, :], n, 0),
+                                                   np.full(n, float(player.speed)), pts, np.zeros(n)), float).reshape(n)
+
+
+def _ticks(player: Player, x: float, y: float, reach: float = 0.0) -> float:
+    """Ticks for `player` to get within `reach` of (x, y): from his actual
+    motion under inertia, else the old straight line at top speed."""
+    if kinematics.INERTIA and reach > 0.0:
+        return float(reach_ticks(player.pos, player.velocity, player.speed, np.array([x, y]), reach,
+                                 facing=kinematics.face_of(player)))
     if kinematics.INERTIA:
         # The one-point form reach_ticks itself uses, without wrapping the
         # point in an array only to unwrap it again.

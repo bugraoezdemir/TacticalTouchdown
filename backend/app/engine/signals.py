@@ -45,6 +45,11 @@ class AttackCall:
     # by JOIN_CLOSE_MIN_M: a run that stops closing cannot make it.
     best_gap: float = float("inf")
     best_tick: int = 0
+    # A bent run (runs._bend_point): the middle point he goes through first,
+    # None once he is past it and for a straight run.
+    via: "np.ndarray | None" = None
+    # A run in behind (runs._judge, JOIN_BEHIND_CREDIT): the point beyond the offside line his run is for.
+    behind: "np.ndarray | None" = None
 
 
 def clear_all_signals(state: GameState) -> None:
@@ -162,6 +167,31 @@ def join_spot_now(call, state: GameState) -> np.ndarray:
     return np.array([x, float(call.spot[1])])
 
 
+def run_target_now(player, call, state: GameState) -> np.ndarray:
+    """Where a runner heads this tick: the middle point of a bent run until he
+    is at it or past it, then his spot (join_spot_now)."""
+    spot = join_spot_now(call, state)
+    if call.behind is not None:
+        # A run in behind: he waits short of the line until a team-mate has the ball at his feet (JOIN_HOLD_OFF,
+        # 0 in the engine), so that he meets the line on the move.
+        from .decisions import mind as _mind
+        team = state.get_team(call.team_id)
+        hold = _mind.of(team, player).JOIN_HOLD_OFF
+        if hold > 0.0:
+            owner = state.get_ball_owner()
+            if owner is None or owner.team_id != team.team_id or owner.player_id == player.player_id:
+                spot = spot - np.array([team.direction * hold, 0.0])
+    via = call.via
+    if via is None:
+        return spot
+    from .constants import JOIN_VIA_ARRIVE_M
+    off = np.asarray(player.pos, dtype=float) - via
+    if math.hypot(float(off[0]), float(off[1])) <= JOIN_VIA_ARRIVE_M or float(off @ (spot - via)) >= 0.0:
+        call.via = None
+        return spot
+    return via
+
+
 def _join_over(player, call, state: GameState, owner) -> bool:
     """A run to join the attack is over once it has done its job, the attack
     has stalled, or he cannot make it: he has the ball; he has been on his
@@ -182,7 +212,8 @@ def _join_over(player, call, state: GameState, owner) -> bool:
         return state.tick - call.best_tick > JOIN_CLOSE_TICKS
     if call.arrived_tick is None:
         call.arrived_tick = state.tick
-    return state.tick - call.arrived_tick > JOIN_WAIT_TICKS
+    from .decisions import mind as _mind
+    return state.tick - call.arrived_tick > _mind.of(state.get_team(call.team_id), player).JOIN_WAIT_TICKS
 
 
 @dataclass(slots=True)

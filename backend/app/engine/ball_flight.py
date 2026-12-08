@@ -43,6 +43,63 @@ from .constants import (
 
 _EPS = 1e-9
 
+# Air drag (FB_AIR_DRAG; the user's note, 2026-11-05: a ball's flight speed
+# falls the longer it flies). Quadratic drag on the horizontal pace of a ball
+# in the air: dv/dt = -AIR_DRAG_PER_M * v^2, so after t ticks a ball struck at
+# vh has pace vh / (1 + c*vh*t) and has gone ln(1 + c*vh*t) / c metres. Each
+# tick of `step` takes exactly that, so the closed forms below and the
+# simulation agree to the tick. c = rho*Cd*A / (2m) = 1.2*0.25*0.038/0.86
+# ~ 0.013 per metre: a 30 m/s ball keeps ~77% of its pace over 20 m. The
+# vertical motion is left a parabola (its speeds are small). Off: c = 0.
+import os as _os
+AIR_DRAG = _os.environ.get("FB_AIR_DRAG", "1") != "0"
+AIR_DRAG_PER_M = 0.013 if AIR_DRAG else 0.0
+
+
+def air_dist(vh: float, t: float) -> float:
+    """Metres a ball in the air struck at horizontal pace `vh` goes in t ticks."""
+    c = AIR_DRAG_PER_M
+    if c <= 0.0:
+        return vh * t
+    return math.log1p(c * vh * max(t, 0.0)) / c
+
+
+def air_eq(dist: float) -> float:
+    """The drag-free distance with the same flight time: a ball in the air
+    takes air_eq(d) / vh ticks to go d metres, and needs pace air_eq(d) / T
+    to go d metres in T ticks. air_eq(d) = d without drag."""
+    c = AIR_DRAG_PER_M
+    if c <= 0.0:
+        return dist
+    if c * dist > 700.0:
+        # Kilometres: never in one flight (a ball crossing almost square to
+        # the line it is measured to); math.expm1 would overflow.
+        return math.inf
+    return math.expm1(c * dist) / c
+
+
+def air_ticks(vh: float, dist: float) -> float:
+    """Ticks for a ball in the air at pace `vh` (now) to go `dist` metres."""
+    return air_eq(dist) / max(vh, _EPS)
+
+
+def air_pace(vh: float, t: float) -> float:
+    """Its horizontal pace t ticks after it was struck at `vh`."""
+    return vh / (1.0 + AIR_DRAG_PER_M * vh * max(t, 0.0))
+
+
+def _air_move(vx: float, vy: float) -> tuple[float, float, float, float]:
+    """One tick in the air: (dx, dy, new vx, new vy)."""
+    c = AIR_DRAG_PER_M
+    if c <= 0.0:
+        return vx, vy, vx, vy
+    s = math.hypot(vx, vy)
+    if s <= _EPS:
+        return 0.0, 0.0, vx, vy
+    go = math.log1p(c * s) / (c * s)
+    keep = 1.0 / (1.0 + c * s)
+    return vx * go, vy * go, vx * keep, vy * keep
+
 
 def airborne(height: float, vz: float) -> bool:
     return height > _EPS or vz > _EPS
@@ -68,7 +125,9 @@ def step(
         height += vz
         if curl != 0.0:
             vel = turned(vel, curl)
-        pos = pos + vel
+        dx, dy, vx, vy = _air_move(float(vel[0]), float(vel[1]))
+        pos = pos + np.array([dx, dy])
+        vel = np.array([vx, vy])
         if height <= 0.0:
             height = 0.0
             up = -vz * BOUNCE_RESTITUTION
@@ -101,8 +160,9 @@ def trajectory(
         if height > _EPS or vz > _EPS:
             vz -= BALL_GRAVITY
             height += vz
-            x += vx
-            y += vy
+            dx, dy, vx, vy = _air_move(vx, vy)
+            x += dx
+            y += dy
             if height <= 0.0:
                 height = 0.0
                 up = -vz * BOUNCE_RESTITUTION
@@ -149,11 +209,12 @@ def drive_launch(dist: float, height: float, pace: float) -> tuple[float, float,
     at `height` when it has gone `dist` metres. Twice round, because the lift
     takes a little from the horizontal speed that fixes how long it needs."""
     vh = pace
+    eq = air_eq(dist)
     for _ in range(2):
-        T = dist / vh
+        T = eq / vh
         vz0 = (height + BALL_GRAVITY * T * (T + 1.0) / 2.0) / T
         vh = math.sqrt(max(pace * pace - vz0 * vz0, 1e-9))
-    return vh, vz0, dist / vh
+    return vh, vz0, eq / vh
 
 
 def bend_start(curl: float, ticks: float) -> float:
@@ -189,8 +250,9 @@ def crossing(
         if height <= 0.0:
             return None
         vx, vy = c * vx - s * vy, s * vx + c * vy
-        x += vx
-        y += vy
+        dx, dy, vx, vy = _air_move(vx, vy)
+        x += dx
+        y += dy
     return y, height
 
 
@@ -199,11 +261,12 @@ def chip_launch(dist: float, height: float, angle_deg: float, pace: float) -> tu
     is at `height`, coming down, when it has gone `dist` metres. None if that
     needs more than `pace` (3-D). From tan(angle) = vz0 / vh, with vh = dist/T
     and height_at(vz0, T) = height."""
-    span = dist * math.tan(math.radians(angle_deg)) - height
+    eq = air_eq(dist)
+    span = eq * math.tan(math.radians(angle_deg)) - height
     if span <= _EPS:
         return None
     T = (-1.0 + math.sqrt(1.0 + 8.0 * span / BALL_GRAVITY)) / 2.0
-    vh = dist / T
+    vh = eq / T
     vz0 = (height + BALL_GRAVITY * T * (T + 1.0) / 2.0) / T
     if math.hypot(vh, vz0) > pace:
         return None
@@ -240,10 +303,11 @@ def loft_launch(dist: float, angle_deg: float) -> tuple[float, float, float] | N
     if dist <= _EPS:
         return None
     tan = math.tan(math.radians(angle_deg))
-    T = (-1.0 + math.sqrt(1.0 + 8.0 * dist * tan / BALL_GRAVITY)) / 2.0
+    eq = air_eq(dist)
+    T = (-1.0 + math.sqrt(1.0 + 8.0 * eq * tan / BALL_GRAVITY)) / 2.0
     if T <= _EPS:
         return None
-    vh = dist / T
+    vh = eq / T
     vz0 = BALL_GRAVITY * (T + 1.0) / 2.0
     if math.hypot(vh, vz0) > LOFT_SPEED_MAX:
         return None

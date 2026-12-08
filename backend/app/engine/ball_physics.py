@@ -30,6 +30,8 @@ from __future__ import annotations
 import math
 from functools import lru_cache
 
+import numpy as np
+
 from .constants import BALL_STOP_THRESHOLD
 
 _EPS = 1e-9
@@ -167,6 +169,18 @@ def speed_for_arrival(friction: float, dist: float, ticks: float) -> float:
     if ticks <= 0.0 or dist <= 0.0:
         return 0.0
     return dist / ticks + friction * (ticks + 1.0) / 2.0
+
+
+def nominal_pass_speeds(friction: float, dists) -> np.ndarray:
+    """nominal_pass_speed for many distances at once: the same sums, element by element."""
+    from .constants import PASS_TICKS_BASE, PASS_TICKS_PER_M, PASS_SPEED_MIN
+
+    d = np.asarray(dists, dtype=float)
+    ticks = PASS_TICKS_BASE + PASS_TICKS_PER_M * d
+    ok = (d > 0.0) & (ticks > 0.0)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        arrival = np.where(ok, d / np.where(ok, ticks, 1.0) + friction * (ticks + 1.0) / 2.0, 0.0)
+    return np.where(d <= 0.0, PASS_SPEED_MIN, np.maximum(PASS_SPEED_MIN, arrival))
 
 
 def nominal_pass_speed(friction: float, dist: float) -> float:

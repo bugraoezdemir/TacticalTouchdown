@@ -7,6 +7,7 @@ import pickle
 from collections.abc import Callable
 
 from .engine.headless import MatchSpec, simulate
+from .engine.tournament import REACTIVE
 
 
 class _LiveScores(dict):
@@ -22,4 +23,4 @@ class _LiveScores(dict):
 
 def run(data, post: Callable[..., None]) -> bytes:
     spec: MatchSpec = pickle.loads(data.to_bytes() if hasattr(data, "to_bytes") else data)
-    return pickle.dumps(simulate(spec, live=_LiveScores(post), reactive=True))
+    return pickle.dumps(simulate(spec, live=_LiveScores(post), reactive=REACTIVE))

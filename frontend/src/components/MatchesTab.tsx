@@ -109,7 +109,6 @@ export function MatchesTab({ tournament }: Props) {
 
   return (
     <div className="matches-tab">
-      <h2>Matches</h2>
       <p className="muted">
         Every played fixture. Click one for team and player statistics —
         highlighted cells are the ones the adaptation rules react to.

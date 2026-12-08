@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
+from . import mind as _mind
 from ..constants import (
     BLOCK_ACROSS_NEAR,
     BLOCK_FRONT_RANK,
@@ -48,12 +49,19 @@ from ..constants import (
     SHAPE_CALL_TICKS,
 )
 
+from .. import depth as _phase_depth
+
 if TYPE_CHECKING:
     from ..models import GameState, Player, Team
 
 # A/B switch (on); 0 restores the stations built from the slide, the goal
 # funnel, the recovery run and the distance from goal.
 SHAPE_CALL = os.environ.get("FB_SHAPE_CALL", "1") != "0"
+# The narrow call (2026-11-16): the back caller may call the shape tighter
+# toward the middle of our goal when the danger is high (NARROW_*; mind values
+# narrow_call, funnel). Across only: the line's depth stays the call's. Off:
+# never called.
+SHAPE_FUNNEL = os.environ.get("FB_SHAPE_FUNNEL", "1") != "0"
 
 
 @dataclass(slots=True)
@@ -72,6 +80,9 @@ class ShapeCall:
     # The call it replaced: the shape glides from that one over
     # SHAPE_CALL_EASE_TICKS, or every station would step on each call.
     previous: "ShapeCall | None" = None
+    # The narrow call: share by which each station's distance across from the
+    # middle of our goal shrinks (0: not called).
+    narrow: float = 0.0
 
 
 def _depth(point: np.ndarray, team: Team) -> float:
@@ -114,11 +125,13 @@ def make_call(state: GameState, team: Team, previous: ShapeCall | None = None) -
     follow = COMPACT_SLIDE_NEUTRAL * team.tactics.compactness ** COMPACT_SLIDE_GAIN
     slid = back + (ball_depth - PITCH_LENGTH / 2.0) * min(0.95, SHAPE_BLOCK_SLIDE_X * follow)
     weight = _clip01((LINE_FADE_FAR - ball_depth) / (LINE_FADE_FAR - DANGER_FAR))
-    floor = LINE_SHARE * ball_depth
+    floor = _mind.of(team).LINE_SHARE * ball_depth
     line = max(BLOCK_LINE_MIN, slid + weight * max(0.0, floor - slid))
+    # Defensive depth raises or drops the whole block (depth.py).
+    line = _phase_depth.called_line(line, ball_depth, team)
 
     # How long: the men behind the front rank fit in behind the ball.
-    room = ball_depth - RECOVER_DEPTH - line
+    room = ball_depth - _mind.of(team).RECOVER_DEPTH - line
     length = min(1.0, max(BLOCK_LENGTH_MIN, room / max(front - back, 1e-6)))
 
     # How far across, and how tight: towards the ball, but less so near our
@@ -128,6 +141,19 @@ def make_call(state: GameState, team: Team, previous: ShapeCall | None = None) -
     across = offset * min(0.95, SHAPE_BLOCK_SLIDE_Y * follow) * near
     squeeze = _clip01((BLOCK_SQUEEZE_FAR - ball_depth) / (BLOCK_SQUEEZE_FAR - DANGER_FAR))
     width = 1.0 - (1.0 - BLOCK_WIDTH_MIN) * squeeze
+
+    # The narrow call: he calls the shape tighter toward the middle when the
+    # danger reaches his level, and keeps it until the danger has clearly fallen.
+    narrow = 0.0
+    if SHAPE_FUNNEL:
+        from ..constants import NARROW_RELEASE
+        from .off_ball import _danger_level          # off_ball imports this module
+        own_goal_x = LEFT_GOAL_X if team.direction == 1 else RIGHT_GOAL_X
+        level = _danger_level(state, team, own_goal_x)
+        mind = _mind.of(team)
+        on = level >= mind.NARROW_CALL_LEVEL or (
+            previous is not None and previous.narrow > 0.0 and level >= NARROW_RELEASE * mind.NARROW_CALL_LEVEL)
+        narrow = mind.NARROW_SHARE if on else 0.0
 
     tick = state.tick
     return ShapeCall(
@@ -142,6 +168,7 @@ def make_call(state: GameState, team: Team, previous: ShapeCall | None = None) -
         width=width,
         centre_y=sum(float(p.assigned_pos[1]) for p in outfield) / len(outfield),
         outlet_id=_outlet(outfield, team, previous),
+        narrow=narrow,
     )
 
 
@@ -162,10 +189,13 @@ def _station(player: Player, call: ShapeCall, team: Team) -> np.ndarray:
     depth = call.line + (_depth(player.assigned_pos, team) - call.back) * length
     own_goal_x = LEFT_GOAL_X if team.direction == 1 else RIGHT_GOAL_X
     y = call.centre_y + call.across + (float(player.assigned_pos[1]) - call.centre_y) * call.width
-    return np.array([
+    station = np.array([
         min(PITCH_LENGTH, max(0.0, own_goal_x + team.direction * depth)),
         min(PITCH_WIDTH, max(0.0, y)),
     ])
+    if call.narrow > 1e-9:
+        station[1] = GOAL_CENTER_Y + (station[1] - GOAL_CENTER_Y) * (1.0 - call.narrow)
+    return station
 
 
 def update_shape_calls(state: GameState) -> None:
@@ -177,6 +207,7 @@ def update_shape_calls(state: GameState) -> None:
     if not SHAPE_CALL:
         return
     for team in (state.home_team, state.away_team):
+        _mind.enter(team)
         tid = team.team_id
         waiting = state.shape_calls_waiting.get(tid)
         if waiting is not None and state.tick >= waiting.heard_tick:

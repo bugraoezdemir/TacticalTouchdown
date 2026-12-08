@@ -6,6 +6,7 @@ import numpy as np
 from fastapi import APIRouter, HTTPException
 
 from ...db.schemas import (
+    KitDTO,
     MatchStatsDTO,
     PlayerStatsDTO,
     TeamStatsDTO,
@@ -28,6 +29,11 @@ router = APIRouter()
 
 # Server-owned simulation state — no client round-trip needed.
 _state: GameState | None = None
+# Called after every live tick when set (personal minds: the recorder of the user's match).
+after_tick = None
+# Plays one tick of the live match in place of game_loop.tick when set (2026-12-06, the ladder with FB_LIVE_RUST=1:
+# the Rust engine, its state loaded back into the same GameState; app/ladder/ladder_live.live_tick).
+live_tick = None
 
 # Reactive tactics for the live match. Rebuilt whenever `_state` is, because a
 # manager caches each side's BASE tactics -- a stale one would carry the
@@ -40,6 +46,7 @@ def attach_manager(
     user_team_id: int | None = None,
     opponent_biases: dict | None = None,
     opponent_is_home: bool | None = None,
+    reactive: bool = True,
 ) -> None:
     """Give the live match a reactive-tactics manager.
 
@@ -62,6 +69,11 @@ def attach_manager(
             home_biases = opponent_biases
         else:
             away_biases = opponent_biases
+    if not reactive:
+        # A league match with reactions off (tournament.REACTIVE): nobody
+        # adapts and no stored overrides are rewritten.
+        _manager = MatchManager(state, home_enabled=False, away_enabled=False)
+        return
     _manager = MatchManager(
         state,
         home_enabled=user_team_id != state.home_team.team_id,
@@ -117,7 +129,9 @@ def simulation_tick(n: int = 1) -> GameStateDTO:
     for _ in range(max(1, min(MAX_TICKS_PER_REQUEST, n))):
         if _state.finished:
             break
-        _state = tick(_state)
+        _state = (live_tick or tick)(_state)
+        if after_tick is not None:          # personal minds: the live match's recorder
+            after_tick(_state)
         # Reactive tactics run here too, not only in headless matches --
         # otherwise a rival never adapts in the match the user is watching.
         if _manager is not None:
@@ -189,12 +203,19 @@ def set_tactics(update: TacticsUpdate) -> GameStateDTO:
         team.tactics.man_marking = update.man_marking
     if update.wing_attacks is not None:
         team.tactics.wing_attacks = update.wing_attacks
+    if update.defensive_depth is not None:
+        team.tactics.defensive_depth = update.defensive_depth
+    if update.offensive_depth is not None:
+        team.tactics.offensive_depth = update.offensive_depth
     if update.formation is not None:
         # A name cannot be clamped the way a bias can, so reject it outright.
         if update.formation not in FORMATIONS:
             raise HTTPException(
                 status_code=400, detail=f"Unknown formation {update.formation!r}"
             )
+        if update.formation != team.tactics.formation:
+            team.tactics.custom_slots = ()   # they belonged to the old shape
+            team.tactics.custom_runs = ()
         team.tactics.formation = update.formation
     # Player overrides are applied BEFORE re-stationing, because
     # apply_formation resolves each player's depth from their own override.
@@ -252,6 +273,10 @@ def set_tactics(update: TacticsUpdate) -> GameStateDTO:
         # Formation, team depth and per-player depth all feed assigned_pos.
         apply_formation(team)
 
+    # The user's side of a league match: the change is the season's at once,
+    # not only when the match is recorded (imported here: tournament imports us).
+    from . import tournament as _season
+    _season.store_live_tactics(update.team_id)
     return _to_dto(_state)
 
 
@@ -264,10 +289,14 @@ def reset_simulation() -> GameStateDTO:
     again rather than a reroll for a better result.
     """
     global _state
-    _state = _reload_tournament_match() or build_test_state()
+    league = _reload_tournament_match()
+    _state = league or build_test_state()
     # A league fixture knows who the user is; a friendly is always home.
+    from ...engine.tournament import REACTIVE
+
     attach_manager(
-        _state, _tournament_user_team_id() or _state.home_team.team_id
+        _state, _tournament_user_team_id() or _state.home_team.team_id,
+        reactive=REACTIVE or league is None,
     )
     return _to_dto(_state)
 
@@ -313,7 +342,7 @@ def _reload_tournament_match() -> GameState | None:
 
     if tournament._tournament is None or tournament._live_fixture is None:
         return None
-    return tournament._tournament.build_match(tournament._live_fixture)
+    return tournament.build_live(tournament._tournament, tournament._live_fixture)
 
 
 # ── Serialisation (domain → DTO) ─────────────────────────────────────────────
@@ -329,6 +358,21 @@ def _clock(state: GameState) -> tuple[int, int]:
     into_half = max(0, min(into_half, HALF_LENGTH_TICKS))
     seconds = into_half / HALF_LENGTH_TICKS * DISPLAY_HALF_MINUTES * 60.0
     return int(seconds // 60), int(seconds % 60)
+
+
+def _restart_setup_label(state) -> str | None:
+    """What a restart on the run (engine.restart_runs) is waiting for."""
+    setup = getattr(state, "restart_setup", None)
+    if setup is None:
+        return None
+    from app.engine import restart_runs
+    if setup.kind == "throw_in":
+        return "Throw-in"
+    taker = state.get_player(setup.taker_id)
+    on_ball = float(np.hypot(*(taker.pos - setup.spot))) <= restart_runs.RESTART_ARRIVE_M
+    if on_ball and not restart_runs.safe(state, setup):
+        return "Goal kick: waiting for the box to clear"
+    return "Goal kick"
 
 
 def _to_dto(state: GameState) -> GameStateDTO:
@@ -349,6 +393,7 @@ def _to_dto(state: GameState) -> GameStateDTO:
         home_score=state.home_score,
         away_score=state.away_score,
         restart_pause=state.restart_pause,
+        restart_setup=_restart_setup_label(state),
         finished=state.finished,
         clock_minute=_clock(state)[0],
         clock_second=_clock(state)[1],
@@ -423,7 +468,11 @@ def _tactics_dto(tactics) -> TeamTacticsDTO:
         press_aggression=tactics.press_aggression,
         man_marking=tactics.man_marking,
         wing_attacks=tactics.wing_attacks,
+        defensive_depth=getattr(tactics, "defensive_depth", 1.0),
+        offensive_depth=getattr(tactics, "offensive_depth", 1.0),
         formation=tactics.formation,
+        custom_slots=[[float(v) for v in s] for s in getattr(tactics, "custom_slots", ())],
+        custom_runs=[[float(v) for v in s] for s in getattr(tactics, "custom_runs", ())],
     )
 
 
@@ -434,7 +483,12 @@ def _team_dto(team: Team) -> TeamDTO:
         players=[_player_dto(p) for p in team.players],
         direction=team.direction,
         tactics=_tactics_dto(team.tactics),
+        kit=_kit_dto(team.kit),
     )
+
+
+def _kit_dto(kit) -> KitDTO:
+    return KitDTO(shirt=kit.shirt, trim=kit.trim, pattern=kit.pattern)
 
 
 def _player_dto(p: Player) -> PlayerDTO:
@@ -446,6 +500,7 @@ def _player_dto(p: Player) -> PlayerDTO:
         tactical=p.tactical,
         pos=p.pos.tolist(),
         velocity=p.velocity.tolist(),
+        facing=None if p.facing is None else p.facing.tolist(),
         speed=p.speed,
         strength=p.strength,
         intelligence=p.intelligence,
