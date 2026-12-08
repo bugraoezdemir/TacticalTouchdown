@@ -1,5 +1,5 @@
 # CI for v0.1.0 (2026-12-08): runs on pull requests and by hand (Actions tab, "Run workflow").
-#  - engine: builds the Rust engine (fb_engine) on Linux, Windows and macOS (Apple silicon and Intel), installs it
+#  - engine: builds the two Rust packages (fb_engine, the engine; fb_core, the solvers the ladder game requires) on Linux, Windows and macOS (Apple silicon and Intel), installs it
 #    with the game, and plays the smoke test in both modes (a new game, a real matchday, a season end with its
 #    transfer window); the built wheels are kept as artifacts.
 #  - tests: the Python test suite on Linux; the failures known before v0.1.0 (backend/tests/known_failures.txt)
@@ -31,12 +31,15 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: backend/fb_engine
-      - name: Build the Rust engine wheel
+          workspaces: |
+            backend/fb_engine
+            backend/fb_core
+      - name: Build the Rust wheels (fb_engine, fb_core)
         run: |
           python -m pip install --upgrade pip maturin
           maturin build --release -m backend/fb_engine/Cargo.toml -o wheels
-      - name: Install the game and the engine
+          maturin build --release -m backend/fb_core/Cargo.toml -o wheels
+      - name: Install the game and the Rust wheels
         shell: bash
         run: |
           python -m pip install .
@@ -51,7 +54,7 @@ jobs:
         run: python -m app.ladder.smoke
       - uses: actions/upload-artifact@v4
         with:
-          name: fb_engine-${{ matrix.os }}
+          name: wheels-${{ matrix.os }}
           path: wheels/*.whl
 
   tests:
@@ -65,12 +68,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: backend/fb_engine
+          workspaces: |
+            backend/fb_engine
+            backend/fb_core
       - name: Install
         run: |
           python -m pip install --upgrade pip maturin
           python -m pip install -r backend/requirements.txt
-          python -m pip install ./backend/fb_engine
+          python -m pip install ./backend/fb_engine ./backend/fb_core
       - name: Tests
         working-directory: backend
         env:
