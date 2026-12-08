@@ -1,0 +1,15 @@
+{
+  "latest": "0.0.9.1",
+  "next": {
+    "version": "0.1.0",
+    "date": "2026-12-08",
+    "note": "Ladder or League with any club; every player's mind learns; transfers"
+  },
+  "releases": [
+    {
+      "version": "0.0.9.1",
+      "date": "2026-11-03",
+      "note": "An 18-team season with your tactics: the first version that runs in the browser."
+    }
+  ]
+}
