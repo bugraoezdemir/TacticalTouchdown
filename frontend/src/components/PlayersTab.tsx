@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { apiFetch } from "../api";
+import { Club, Player } from "../links";
 
 /** Players (v0.1.0, 2026-12-07, Workplan task 6.12): every squad player of the ladder with his league numbers this
  * season or over his career, his rating among the players of his position, and his past seasons (click a name). */
@@ -38,7 +39,6 @@ export function PlayersTab({ season, matchday }: { season: number; matchday: num
   const [position, setPosition] = useState<string>("all");
   const [search, setSearch] = useState("");
   const [sort, setSort] = useState<{ key: Key; down: boolean }>({ key: "goals", down: true });
-  const [open, setOpen] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     try {
@@ -138,10 +138,10 @@ export function PlayersTab({ season, matchday }: { season: number; matchday: num
           {rows.map((p) => {
             const k = keyOf(p);
             const pct = passPct(p);
-            return [
+            return (
               <tr key={k} className={p.user ? "user-row" : undefined}>
-                <td><button className="link-button" onClick={() => setOpen(open === k ? null : k)}>{p.name}</button></td>
-                <td>{p.club}{p.user ? " (you)" : ""}</td>
+                <td><Player name={p.name} club={p.club_index} id={p.id} /></td>
+                <td><Club name={p.club} club={p.club_index} />{p.user ? " (you)" : ""}</td>
                 <td>{p.league ?? "—"}</td>
                 <td>{p.position}</td>
                 <td>{p.apps}</td>
@@ -157,37 +157,8 @@ export function PlayersTab({ season, matchday }: { season: number; matchday: num
                 <td>{p.conceded}</td>
                 <td>{p.blame.toFixed(2)}</td>
                 <td className="small">{rankWords(p)}</td>
-              </tr>,
-              open === k && (
-                <tr key={`${k}-card`}>
-                  <td colSpan={17}>
-                    <div className="small" style={{ padding: "6px 4px" }}>
-                      <b>{p.name}</b>, {POSITIONS[p.position] ?? p.position}{p.role ? ` (plays ${p.role})` : ""}, {p.club}.
-                      {" "}{p.apps} league games, {p.minutes} minutes, {p.touches} touches, {p.passes} passes.
-                      {p.seasons.length === 0 ? (
-                        <p className="muted">No finished season yet.</p>
-                      ) : (
-                        <table className="league-table" style={{ marginTop: 6 }}>
-                          <thead>
-                            <tr><th>Season</th><th>Club</th><th>Lg</th><th>Apps</th><th>G</th><th>A</th><th>xG</th>
-                              <th>Ch</th><th>Won</th><th>CS</th><th>GA</th><th>Rating</th></tr>
-                          </thead>
-                          <tbody>
-                            {p.seasons.map((s) => (
-                              <tr key={s.season}>
-                                <td>{s.season}</td><td>{s.club}</td><td>{s.div ?? "—"}</td><td>{s.apps}</td>
-                                <td>{s.goals}</td><td>{s.assists}</td><td>{s.xg.toFixed(2)}</td><td>{s.chances}</td>
-                                <td>{s.won}</td><td>{s.clean_sheets}</td><td>{s.conceded}</td><td>{rankWords(s)}</td>
-                              </tr>
-                            ))}
-                          </tbody>
-                        </table>
-                      )}
-                    </div>
-                  </td>
-                </tr>
-              ),
-            ];
+              </tr>
+            );
           })}
         </tbody>
       </table>

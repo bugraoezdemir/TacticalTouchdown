@@ -88,11 +88,32 @@ def game_lines(r, apps):
     return lines
 
 
+def _rec(P, key, role):
+    return P.setdefault(key, dict(season=blank(), career=blank(), seasons=[], role=role))
+
+
 def record(L, meta, res):
-    """A matchday's league games into the season's totals (L["pstats"])."""
+    """A matchday's league games into the season's totals (L["pstats"]). With TL_RATING2 (task 6.16) also the
+    training games, into each player's training totals (rec["train"], kept apart from the league's), and the league
+    results into the club ratings (prating.elo_game)."""
+    from app.ladder import prating as PR
     P = L.setdefault("pstats", {})
     for mt, r in zip(meta, res):
-        if mt[0] != "league" or r.get("error") or "psh" not in r:
+        if PR.RATING2 and mt[0] == "train" and not r.get("error") and "psh" in r:
+            ci, app = mt[1], mt[3]
+            c = L["clubs"][ci]
+            lines = game_lines(r, {ci: [(i, pid, role) for i, _, _, pid, role in app]})
+            for i, _, _, pid, role in app:
+                t = _rec(P, (ci, int(c["ids"][i])), role).setdefault("train", blank())
+                for k, v in lines[pid].items():
+                    t[k] += v
+            continue
+        if mt[0] != "league" or r.get("error"):
+            continue
+        club_game(L, mt[1], mt[2], r)
+        if PR.RATING2:
+            PR.elo_game(L, mt[1], mt[2], int(r["h"]["goals"]), int(r["a"]["goals"]))
+        if "psh" not in r:
             continue
         apps = mt[4]
         lines = game_lines(r, apps)
@@ -100,10 +121,44 @@ def record(L, meta, res):
             c = L["clubs"][ci]
             for i, pid, role in lst:
                 key = (ci, int(c["ids"][i]))
-                rec = P.setdefault(key, dict(season=blank(), career=blank(), seasons=[], role=role))
+                rec = _rec(P, key, role)
                 rec["role"] = role
                 for k, v in lines[pid].items():
                     rec["season"][k] += v
+
+
+CLUB_COUNTS = ("games", "goals", "conceded", "shots", "shots_against", "on_target", "xg", "xg_against", "possession",
+               "possession_against", "final_third", "final_third_against", "passes", "passes_completed", "crosses",
+               "corners", "clean_sheets")
+
+
+def club_blank():
+    return {k: 0 for k in CLUB_COUNTS}
+
+
+def club_game(L, h, a, r):
+    """One league game into both clubs' season totals (L["cstats"], task 6.17: the club page's statistics; possession
+    and the final third in ticks, so a share is own / (own + against))."""
+    C = L.setdefault("cstats", {})
+    for ci, me, them in ((h, r["h"], r["a"]), (a, r["a"], r["h"])):
+        x = C.setdefault(ci, dict(season=club_blank(), seasons=[]))["season"]
+        x["games"] += 1
+        x["goals"] += int(me.get("goals", 0))
+        x["conceded"] += int(them.get("goals", 0))
+        x["clean_sheets"] += 1 if int(them.get("goals", 0)) == 0 else 0
+        x["shots"] += int(me.get("shots", 0))
+        x["shots_against"] += int(them.get("shots", 0))
+        x["on_target"] += int(me.get("shots_on_target", 0))
+        x["xg"] += float(me.get("xg", 0.0))
+        x["xg_against"] += float(them.get("xg", 0.0))
+        x["possession"] += int(me.get("possession_ticks", 0))
+        x["possession_against"] += int(them.get("possession_ticks", 0))
+        x["final_third"] += int(me.get("possession_final_third_ticks", 0))
+        x["final_third_against"] += int(them.get("possession_final_third_ticks", 0))
+        x["passes"] += int(me.get("passes", 0))
+        x["passes_completed"] += int(me.get("passes_completed", 0))
+        x["crosses"] += int(me.get("crosses", 0))
+        x["corners"] += int(me.get("corners", 0))
 
 
 def ranks(values):
@@ -124,10 +179,12 @@ def ratings(L):
     """{(ci, id): (rating, share of his position's players below him, words)} for every squad player now (None
     before his first game this season)."""
     from app.ladder import ladder_live as LL
+    from app.ladder import prating as PR
     T, _ = LL._mods()
+    allp = PR.parts(L) if PR.RATING2 else None
     raw = {}
     for ci, c in enumerate(L["clubs"]):
-        for i, rt in enumerate(LL.season_ratings(L, ci)):
+        for i, rt in enumerate(PR.club_scores(L, ci, allp) if allp is not None else LL.season_ratings(L, ci)):
             if rt is not None:
                 raw.setdefault(T.squad(c)[i], {})[(ci, int(c["ids"][i]))] = rt
     out = {}
@@ -140,28 +197,45 @@ def ratings(L):
 def season_end(L):
     """At the season's end, before the draft: each player's season line (his club, league, position, rating) into
     his career, and a new season."""
+    from app.ladder import prating as PR
     P = L.get("pstats") or {}
     rt = ratings(L)
+    allp = PR.parts(L) if PR.RATING2 else {}
     div_of = {ci: d + 1 for d, div in enumerate(L["divs"]) for ci in div}
     for (ci, pid), rec in P.items():
-        if rec["season"]["apps"] == 0 and (ci, pid) not in rt:
+        if rec["season"]["apps"] == 0 and (ci, pid) not in rt and not rec.get("train", {}).get("apps"):
             continue
         r = rt.get((ci, pid))
-        rec["seasons"].append(dict(season=L["season"] + 1, club=L["clubs"][ci]["name"], div=div_of.get(ci),
-                                   role=rec.get("role"), rating=None if r is None else round(r[0], 3),
-                                   rank=None if r is None else round(r[1], 3), words=None if r is None else r[2],
-                                   **rec["season"]))
+        line = dict(season=L["season"] + 1, club=L["clubs"][ci]["name"], div=div_of.get(ci), role=rec.get("role"),
+                    rating=None if r is None else round(r[0], 3), rank=None if r is None else round(r[1], 3),
+                    words=None if r is None else r[2], **rec["season"])
+        pp = allp.get((ci, pid))
+        if pp is not None:                       # task 6.16: the score (next season's prior) and its parts
+            line.update(score=pp["score"], parts={k: pp[k] for k in ("club", "standing", "stats", "prev", "elo")})
+        if rec.get("train"):
+            line["train"] = rec["train"]
+            tc = rec.setdefault("train_career", blank())
+            for k, v in rec["train"].items():
+                tc[k] += v
+            rec["train"] = blank()
+        rec["seasons"].append(line)
         for k, v in rec["season"].items():
             rec["career"][k] += v
         rec["season"] = blank()
+    for ci, cs in (L.get("cstats") or {}).items():          # the clubs' season totals (task 6.17)
+        if cs["season"]["games"]:
+            cs["seasons"].append(dict(season=L["season"] + 1, div=div_of.get(ci), **cs["season"]))
+        cs["season"] = club_blank()
 
 
 def table(L, scope="season"):
     """The list page: one line per current squad player (scope "season" or "career")."""
     from app.ladder import ladder_live as LL
     T, _ = LL._mods()
+    from app.ladder import prating as PR
     P = L.get("pstats") or {}
     rt = ratings(L)
+    allp = PR.parts(L) if PR.RATING2 else {}
     div_of = {ci: d + 1 for d, div in enumerate(L["divs"]) for ci in div}
     rows = []
     for ci, c in enumerate(L["clubs"]):
@@ -177,7 +251,8 @@ def table(L, scope="season"):
                      role=None if rec is None else rec.get("role"), league=div_of.get(ci),
                      user=ci == L.get("user"), rating=None if r is None else round(r[0], 3),
                      rank=None if r is None else round(r[1], 3), words=None if r is None else r[2],
-                     seasons=[] if rec is None else rec["seasons"])
+                     seasons=[] if rec is None else rec["seasons"],
+                     rating_parts=allp.get(key))
             x["xg"], x["blame"] = round(x["xg"], 2), round(x["blame"], 2)
             rows.append(x)
     return rows

@@ -271,6 +271,9 @@ def season_end(L):
                 c["lmean"], c["ln"] = 0.0, 0
             else:
                 c["ln"] = min(c["ln"], 5)
+    # task 6.16 (TL_RATING2): the releases and the draft's parents go by the rating anchored in matches against other
+    # clubs, taken before the season's statistics move into the players' careers
+    R2 = T.PR.parts(L) if (T.PR.RATING2 and T.PS.PSTATS) else None
     if T.TR.TRANSFERS:
         T.TR.snapshot(L)                                   # the ratings the window's prices use, before the draft
     if T.PS.PSTATS:
@@ -278,8 +281,12 @@ def season_end(L):
     if FAIL3:
         strategy_after_failure(L)
     lam = L.get("lam", 0.5)
+    index_of = {id(c): ci for ci, c in enumerate(C)}
 
     def season_rating(c):
+        if R2 is not None:                                 # no data yet (None): at the bottom
+            sc = T.PR.club_scores(L, index_of[id(c)], R2)
+            return n.array([-9.0 if v is None else v for v in sc])
         fs0, fn0, cs0, cn0 = c["s0"]
         form = (c["fsum"] - fs0) / n.maximum(c["fn"] - fn0, 1.0)
         cred = (c["csum"] - cs0) / n.maximum(c["cn"] - cn0, 1.0)

@@ -137,18 +137,68 @@ def _style_words(style):
             "4231_possession": "4-2-3-1 possession", "352_wings": "3-5-2 wings", "user": "the user's"}.get(style, style)
 
 
-def create(folder, seed=SEED):
+def user_name(L):
+    return L["clubs"][L["user"]]["name"]
+
+
+def _hand_over(L, ui, start):
+    """A game from start minds managed by another club than the source's (2026-12-08, the user: "one can only play
+    with freiburg"): the source's user club gets an AI manager who goes on playing the tactics its minds were trained
+    under (the user's last ones); the chosen club becomes the user's, its first tactics those its AI manager played
+    (as adopt does), its strategy weights the manager's until the user sets them."""
+    T, TL = _mods()
+    old = L["user"]
+    if ui == old:
+        return
+    co, cn = L["clubs"][old], L["clubs"][ui]
+    co["style"] = "default"
+    co["tac"] = dict(start["user_tactics"])
+    co.pop("arch", None)
+    tac = T.club_tac(cn)
+    start["user_tactics"] = dict(tac) if isinstance(tac, dict) else dict(T.A.TACTICS[tac])
+    for k in ("tac", "arch", "cand_form", "rev"):
+        cn.pop(k, None)
+    cn["style"] = TL.USER_STYLE
+    L["user"] = ui
+
+
+def start_clubs(mode):
+    """The clubs a new game of this mode can be managed with, in their leagues: [(name, league)]."""
+    T, TL = _mods()
+    from app.ladder import startminds
+    L = startminds.load(mode)
+    if L is None:
+        from app.ladder.tladder import NAMES
+        return [(name, None) for name in NAMES] if mode == "ladder" else None
+    return [(L["clubs"][ci]["name"], d + 1) for d, div in enumerate(L["divs"]) for ci in div]
+
+
+def create(folder, seed=SEED, user=None):
+    """A new game, managed by the club named user (default Freiburg)."""
     T, TL = _mods()
     from app.engine.models import TeamTactics
     from app.engine.tournament import TacticsPreset, Tournament, TournamentTeam
-    L = TL.new_ladder(0.2, seed, "credit", 0.5, True, user=USER)
+    from app.ladder import startminds
+    user = user or USER
+    L = startminds.load(TL.MODE)                       # TL_START_MINDS: the minds of a played game (task 6.8)
+    start = None if L is None else L["start_minds"]
+    if L is None:
+        L = TL.new_ladder(0.2, seed, "credit", 0.5, True, user=user)
+    else:
+        L["seed"] = seed
+        names = [c["name"] for c in L["clubs"]]
+        if user not in names:
+            raise ValueError(f"{user} does not play in this mode")
+        _hand_over(L, names.index(user), start)
     teams = []
     for ci, c in enumerate(L["clubs"]):
         d = _division_of(L, ci)
         style = "default" if ci == L["user"] else c["style"]
+        # with start minds the user's club starts on the tactics its minds were trained under
+        tac = start["user_tactics"] if start and ci == L["user"] else T.A.TACTICS[style]
         teams.append(TournamentTeam(
             team_id=ci + 1, name=c["name"], is_user=ci == L["user"],
-            preset=TacticsPreset(name="Default", tactics=TeamTactics(**T.A.TACTICS[style])),
+            preset=TacticsPreset(name="Default", tactics=TeamTactics(**tac)),
             division=d, division_history=[d], mind={},
             mind_label="learning minds" if ci == L["user"] else f"AI manager: {_style_words(c['style'])}",
             mind_how="Club part + a personal part per player; learns in training and in league games; drafts."))
@@ -159,7 +209,9 @@ def create(folder, seed=SEED):
     L["tournament"].fixtures = _fixtures(L)
     _profiles_to_page(L)
     save(L)
-    log(L, f"new ladder: seed {seed}, {USER} in League {_division_of(L, L['user'])}")
+    log(L, f"new ladder: seed {seed}, {user_name(L)} in League {_division_of(L, L['user'])}"
+           + (f", start minds of {os.path.basename(os.path.dirname(start['source']))} after season {start['season']}"
+              if start else ""))
     return L
 
 
@@ -224,6 +276,10 @@ def load_or_create(folder=None):
         L["folder"] = folder
         widen(L)
         sync_user(L)
+        T, _ = _mods()
+        if T.TR.upgrade_window(L):                     # a window opened before the days (task 6.18) starts them
+            log(L, "the open transfer window starts its days (day 1)")
+            save(L)
         return L
     os.makedirs(folder, exist_ok=True)                 # a fresh install: saves/ladder does not exist yet
     return create(folder)
@@ -285,6 +341,9 @@ def season_ratings(L, ci):
     """Each squad player's rating this season, as the draft measures it: lam x his halves' results + (1 - lam) x his
     own credit against his position's (None before his first training game)."""
     T, TL = _mods()
+    from app.ladder import prating as PR
+    if PR.RATING2:                                    # task 6.16: the rating anchored in matches against other clubs
+        return PR.club_scores(L, ci)
     n = T.np()
     c = L["clubs"][ci]
     fs0, fn0, cs0, cn0 = c["s0"]
@@ -327,7 +386,7 @@ def set_strategy(L, weights):
         c["smean"], c["ssd_t"] = None, None
         words = ", ".join(f"{k} {v:g}" for k, v in w.items()) or "none (the result alone)"
         log(L, f"season {L['tournament'].season} matchday {L['tournament'].current_matchday}: "
-               f"{USER}'s strategy set to {words}")
+               f"{user_name(L)}'s strategy set to {words}")
     return w
 
 
@@ -348,8 +407,10 @@ def squad_view(L, team_id):
 def player_ratings(L):
     out = {}
     T, TL = _mods()
+    from app.ladder import prating as PR
+    allp = PR.parts(L) if PR.RATING2 else None
     for ci, c in enumerate(L["clubs"]):
-        for i, r in enumerate(season_ratings(L, ci)):
+        for i, r in enumerate(PR.club_scores(L, ci, allp) if allp is not None else season_ratings(L, ci)):
             if r is not None:
                 out[name_for(L, ci, c["ids"][i])] = round(r, 2)
     return out
@@ -681,7 +742,7 @@ def _season_begins(L):
     t = L["tournament"]
     TL.season_start(L)
     t.fixtures = _fixtures(L)
-    log(L, f"season {t.season} begins; {USER} in League {_division_of(L, L['user'])}")
+    log(L, f"season {t.season} begins; {user_name(L)} in League {_division_of(L, L['user'])}")
     _profiles_to_page(L)
     save(L)
 

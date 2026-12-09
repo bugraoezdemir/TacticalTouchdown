@@ -374,6 +374,8 @@ export interface Tournament {
   /** The user's league. */
   table: TableRow[];
   user_match_pending: boolean;
+  /** The user's league match is loaded and not over (task 6.20): the Match page adopts it. */
+  user_match_live?: boolean;
   sim_job: SimJob | null;
   /** Personal minds: on in this league; every player's current rating by name. */
   personal?: boolean;
@@ -382,6 +384,9 @@ export interface Tournament {
   /** The ladder's judgement against the engine runs in this game (development games only, v0.1.0). */
   yardstick?: boolean;
   window_open?: boolean;
+  window_day?: number | null;
+  window_days?: number | null;
+  window_done?: boolean;
   player_ratings?: Record<string, number>;
   /** The ladder's strategy functions (2026-12-03): what each club is rewarded for besides the result. */
   strategy?: Strategy | null;

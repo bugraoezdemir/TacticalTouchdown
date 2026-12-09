@@ -1,4 +1,5 @@
 import type { MatchStatsDTO, TeamStatsDTO } from "../types/simulation";
+import { Club } from "../links";
 
 interface Props {
   stats: MatchStatsDTO | undefined;
@@ -87,10 +88,10 @@ export function StatsTable({ stats, homeName, awayName }: Props) {
       <div className="stats-head">
         <span className="stats-team">
           <span className="team-dot home-dot" />
-          {homeName}
+          <Club name={homeName} />
         </span>
         <span className="stats-team away">
-          {awayName}
+          <Club name={awayName} />
           <span className="team-dot away-dot" />
         </span>
       </div>

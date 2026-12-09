@@ -42,7 +42,14 @@ MORE = {"TL_STRAT_MORE": "1", "TL_PROFILES": "1", "TL_REVIEW": "1", "TL_REVIEW_K
 # between 22 and 32 (a game saved before keeps its 24 until transfers change them).
 # The posts and the bar stop the ball (2026-12-08, FB_WOODWORK; one matchday of 204 games: goals 70 -> 67, 3 results
 # changed).
-V010 = {"TL_FORM_TEAM": "1", "TL_FAIL3": "1", "TL_PSTATS": "1", "TL_TRANSFERS": "1", "TL_SQUAD": "28", "FB_WOODWORK": "1"}
+# A new game starts from the minds of a played game (2026-12-08, task 6.8, app/ladder/startminds.py): the user's
+# play_h2 after season 15 (Ladder: all 24 clubs where they finished; League: its Leagues 1 to 3).
+# The player rating comes from matches against other clubs (2026-12-08, task 6.16, app/ladder/prating.py): the club's
+# level (a club rating from its league games), his standing in his club from training, and his league statistics
+# against his position; the releases, the draft's parents and the market use it. The training games record player
+# statistics for it (no measurable cost: 102-104 s a matchday either way).
+V010 = {"TL_FORM_TEAM": "1", "TL_FAIL3": "1", "TL_PSTATS": "1", "TL_TRANSFERS": "1", "TL_SQUAD": "28", "FB_WOODWORK": "1",
+        "TL_START_MINDS": "1", "TL_RATING2": "1"}
 
 DEFAULTS = {**GAME, **LEARNING, **STRATEGY, **PASSRACE, **H2, **MORE, **V010}
 

@@ -42,6 +42,7 @@ os.environ["FB_ARENA_RUST"] = "1"
 from app.ladder import arena as A  # noqa: E402
 from app.ladder import SAVES  # noqa: E402
 from app.ladder import pstats as PS  # noqa: E402
+from app.ladder import prating as PR  # noqa: E402
 from app.ladder import transfers as TR  # noqa: E402
 
 TEAM_GENES = ("run_gain", "run_risk", "race_sureness", "rest_defence", "box_from", "box_depth", "box_spread",
@@ -880,6 +881,8 @@ def matchday_jobs(L, md, rng):
                 sign[i] = -sign[i]
             e = E[g]
             want = want_for(L)
+            if PS.PSTATS and PR.RATING2:                      # task 6.16: training statistics (reads only)
+                want = dict(want or {"events": True}, pstats=True, goals=True)
             jobs.append((SEED0 + md * 100_000 + 50_000 + ci * 100 + g,
                          side_spec(c, xa, scale, cu_shift=(SIGMA * sc) * e, pshift=shiftA),
                          side_spec(c, xb, scale, cu_shift=-(SIGMA * sc) * e, pshift=shiftB), QUARTER, (tac_a, tac_b),

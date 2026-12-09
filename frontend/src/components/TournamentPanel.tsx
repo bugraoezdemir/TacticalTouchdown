@@ -2,6 +2,8 @@ import { useState } from "react";
 import type { Fixture, TableRow, Tournament } from "../types/simulation";
 import { buildRows } from "./StatsTable";
 import { KitSwatch, sliderTitle, tone } from "./ProfilesTab";
+import { NewGame } from "./NewGame";
+import { Club } from "../links";
 
 interface Props {
   tournament: Tournament | null;
@@ -10,7 +12,13 @@ interface Props {
   onStartMatch: () => void;
   onAdvance: () => void;
   onNextSeason: () => void;
+  /** The transfer window's next day (task 6.18). */
+  onNextDay?: () => void;
   onNew: () => void;
+  /** The browser game: a new Ladder or League game with the club chosen (absent: the old New tournament button). */
+  onNewGame?: (mode: "ladder" | "league", club: string) => void;
+  /** The first look for a saved game is done (the browser game shows its start screen only then). */
+  ready?: boolean;
 }
 
 /** The names are fixed, so setup can offer them before a tournament exists.
@@ -23,13 +31,19 @@ const CITY_NAMES = [
 ];
 
 export function TournamentPanel({
-  tournament, busy, onCreate, onStartMatch, onAdvance, onNextSeason, onNew,
+  tournament, busy, onCreate, onStartMatch, onAdvance, onNextSeason, onNextDay, onNew, onNewGame, ready = true,
 }: Props) {
+  // The browser game's New game choice, open or closed.
+  const [choosing, setChoosing] = useState(false);
   // Which result row is showing its stats, as "homeId-awayId".
   const [expanded, setExpanded] = useState<string | null>(null);
   // The past seasons are their own page, reached from a link under the title.
   const [showHistory, setShowHistory] = useState(false);
 
+  if (!tournament && onNewGame) {
+    if (!ready) return null;
+    return <NewGame busy={busy} first onStart={onNewGame} />;
+  }
   if (!tournament) {
     return (
       <div className="tournament-setup">
@@ -104,7 +118,8 @@ export function TournamentPanel({
         <div>
           <h2>
             {tournament.window_open
-              ? `Season ${tournament.season - 1} · complete · transfer window open`
+              ? `Season ${tournament.season - 1} · complete · transfer window open${tournament.window_day
+                ? ` · day ${tournament.window_day} of ${tournament.window_days ?? 7}` : ""}`
               : <>Season {tournament.season} ·{" "}
                 {tournament.finished
                   ? "complete"
@@ -138,13 +153,24 @@ export function TournamentPanel({
           >
             {busy ? "Starting…" : "Advance"}
           </button>}
-          {tournament.finished && (
+          {tournament.window_open && tournament.window_day != null && !tournament.window_done && onNextDay && (
             <button
               className="primary"
+              disabled={busy}
+              onClick={onNextDay}
+              title="The evening's answers to the day's offers, then the next morning's offers (see the Transfers tab)"
+            >
+              {tournament.window_day === (tournament.window_days ?? 7) ? "End the last day" : "Next day"}
+            </button>
+          )}
+          {tournament.finished && (
+            <button
+              className={tournament.window_open && tournament.window_day != null && !tournament.window_done
+                ? undefined : "primary"}
               disabled={busy || job?.running === true}
               onClick={onNextSeason}
               title={tournament.window_open
-                ? "Close the transfer window (open offers expire) and draw the new fixtures"
+                ? "Close the transfer window and draw the new fixtures: offers to you expire, and the other clubs trade on through the days left"
                 : tournament.ladder
                 ? "Two up and two down per league, the draft in Leagues 3 and 4, then the transfer window (see the Transfers tab)"
                 : "One up and one down per league, the search changes the lower leagues' tactics, and the new fixtures are drawn"}
@@ -153,10 +179,24 @@ export function TournamentPanel({
                 : tournament.ladder ? `End season ${tournament.season}` : `Start season ${tournament.season + 1}`}
             </button>
           )}
-          <button disabled={busy} onClick={onNew}>
-            New tournament
-          </button>
+          {onNewGame ? (
+            <button disabled={busy} onClick={() => setChoosing(!choosing)} aria-expanded={choosing}>
+              New game…
+            </button>
+          ) : (
+            <button disabled={busy} onClick={onNew}>
+              New tournament
+            </button>
+          )}
         </div>
+        {onNewGame && choosing && (
+          <NewGame
+            busy={busy}
+            first={false}
+            onStart={(mode, club) => { setChoosing(false); onNewGame(mode, club); }}
+            onCancel={() => setChoosing(false)}
+          />
+        )}
       </div>
 
       {job?.running && (
@@ -165,7 +205,7 @@ export function TournamentPanel({
             {tournament.ladder
               ? (job.matchday === 0
                 ? `Every club against the engine — ${job.done} of ${job.total} matches done`
-                : `Matchday ${job.matchday}: the other games, every club's training and the learning (then, after the last matchday, every club against the engine) — ${job.done} of ${job.total} done`)
+                : `Matchday ${job.matchday}: the other games, every club's training and the learning${tournament.yardstick ? " (then, after the last matchday, every club against the engine)" : ""} — ${job.done} of ${job.total} done`)
               : `Simulating matchday ${job.matchday} — ${job.done} of ${job.total} done`}
           </div>
           <div className="sim-progress-track">
@@ -185,8 +225,8 @@ export function TournamentPanel({
 
       {tournament.user_match_pending && userFixture && (
         <p className="muted">
-          Your fixture: <strong>{userFixture.home_name}</strong> v{" "}
-          <strong>{userFixture.away_name}</strong>
+          Your fixture: <strong><Club name={userFixture.home_name} /></strong> v{" "}
+          <strong><Club name={userFixture.away_name} /></strong>
         </p>
       )}
 
@@ -210,7 +250,7 @@ export function TournamentPanel({
                     <ol className="season-final">
                       {d.table.map((r) => (
                         <li key={r.team_id} className={r.is_user ? "user-row" : ""}>
-                          <KitSwatch kit={kitOf(r.team_id)} />{r.name}
+                          <KitSwatch kit={kitOf(r.team_id)} /><Club name={r.name} />
                           <span className="muted"> {r.points}</span>
                         </li>
                       ))}
@@ -265,7 +305,7 @@ export function TournamentPanel({
                       className={`${row.is_user ? "user-row" : ""} ${zone(div.division, row, div.table.length)}`}
                     >
                       <td className="muted">{row.position}</td>
-                      <td><KitSwatch kit={kitOf(row.team_id)} />{row.name}</td>
+                      <td><KitSwatch kit={kitOf(row.team_id)} /><Club name={row.name} /></td>
                       <td>{row.played}</td>
                       <td>{row.won}</td>
                       <td>{row.drawn}</td>
@@ -304,13 +344,13 @@ export function TournamentPanel({
                     key={`${f.home_id}-${f.away_id}`}
                     className={f.involves_user ? "user-fixture" : ""}
                   >
-                    <span className="fx-home">{f.home_name}<KitSwatch kit={kitOf(f.home_id)} /></span>
+                    <span className="fx-home"><Club name={f.home_name} /><KitSwatch kit={kitOf(f.home_id)} /></span>
                     <span className={f.live ? "fx-score fx-live" : "fx-score"}>
                       {f.played || f.live
                         ? `${f.home_goals} – ${f.away_goals}`
                         : "v"}
                     </span>
-                    <span className="fx-away"><KitSwatch kit={kitOf(f.away_id)} />{f.away_name}</span>
+                    <span className="fx-away"><KitSwatch kit={kitOf(f.away_id)} /><Club name={f.away_name} /></span>
                   </li>
                 ))}
               </ul>
@@ -356,9 +396,9 @@ export function TournamentPanel({
                               <table className="match-stats">
                                 <thead>
                                   <tr>
-                                    <th>{f.home_name}</th>
+                                    <th><Club name={f.home_name} /></th>
                                     <th></th>
-                                    <th>{f.away_name}</th>
+                                    <th><Club name={f.away_name} /></th>
                                   </tr>
                                 </thead>
                                 <tbody>

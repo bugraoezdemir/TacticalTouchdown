@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { apiFetch } from "../api";
+import { Club } from "../links";
 
 /** Personal minds: the transfer window between two seasons -- who moved where for what, and every side's money. */
 
@@ -94,7 +95,7 @@ export function WindowReport({ season, open }: { season: number; open: boolean }
           <tbody>
             {teams.map((t) => (
               <tr key={t.team_id} className={t.is_user ? "squad-selected" : ""}>
-                <td>{t.name}{t.is_user ? " ★" : ""}</td>
+                <td><Club name={t.name} />{t.is_user ? " ★" : ""}</td>
                 <td>{t.division}{t.division_before !== t.division
                   ? <span className="muted small"> (from {t.division_before})</span> : ""}</td>
                 {data.recorded && <td>{t.money_before?.toFixed(1)}</td>}

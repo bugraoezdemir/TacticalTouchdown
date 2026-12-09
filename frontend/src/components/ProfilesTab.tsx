@@ -1,5 +1,6 @@
 import { Fragment } from "react";
 import type { KitDTO, TeamTacticsDTO, Tournament } from "../types/simulation";
+import { Club } from "../links";
 
 /** A team's colour as a small dot, as on the pitch. */
 export function KitSwatch({ kit }: { kit?: KitDTO }) {
@@ -89,7 +90,7 @@ export function ProfilesTab({ tournament }: { tournament: Tournament | null }) {
                   </tr>
                 )}
                 <tr className={t.is_user ? "user-row" : ""}>
-                  <td><KitSwatch kit={t.kit} />{t.name}</td>
+                  <td><KitSwatch kit={t.kit} /><Club name={t.name} /></td>
                   {PROFILE.map((p) => {
                     const v = t.tactics[p.key] as number;
                     return (

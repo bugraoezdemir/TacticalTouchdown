@@ -424,6 +424,12 @@ class TournamentDTO(BaseModel):
     ladder: bool = False
     yardstick: bool = False     # the ladder's judgement against the engine runs (TL_YARDSTICK=1; v0.1.0)
     window_open: bool = False   # the ladder's transfer window is open: next-season starts the season (v0.1.0)
+    window_day: int | None = None   # the window's day (1 .. transfers.DAYS) while it is open (task 6.18)
+    window_days: int | None = None  # transfers.DAYS
+    window_done: bool = False       # the window's days are over: only closing it (next-season) is left
+    # the user's league match is loaded in the live slot and not over (task 6.20): the Match page adopts it instead of
+    # loading the fixture again, which would restart it
+    user_match_live: bool = False
     player_ratings: dict[str, float] = {}
     # The ladder's strategy functions (2026-12-03): None outside the ladder.
     strategy: StrategyDTO | None = None

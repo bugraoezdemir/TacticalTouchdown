@@ -195,3 +195,18 @@ def test_a_sim_worker_returns_what_the_season_records(monkeypatch):
     monkeypatch.setattr(browser_sim, "simulate", quick)
     result = pickle.loads(browser_sim.run(data, lambda *a: seen.append(a)))
     assert result.home_goals == 2 and seen[0][2:] == (1, 0, 900)
+
+
+def test_a_sim_worker_plays_a_ladder_game_and_reports_a_failure(monkeypatch):
+    class Arena:
+        @staticmethod
+        def play(job):
+            if job == "bad":
+                raise ValueError("no such side")
+            return {"job": job}
+
+    monkeypatch.setattr(browser_sim, "_arena", lambda: Arena)
+    ok = pickle.loads(browser_sim.run(pickle.dumps(("ladder", (1, 2), 7, "job")), lambda *a: None))
+    bad = pickle.loads(browser_sim.run(pickle.dumps(("ladder", (1, 2), 8, "bad")), lambda *a: None))
+    assert ok == ("ladder", (1, 2), 7, {"job": "job"}, None)
+    assert bad[:4] == ("ladder", (1, 2), 8, None) and bad[4] == "ValueError: no such side"

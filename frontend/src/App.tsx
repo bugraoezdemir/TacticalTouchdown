@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Pitch } from "./components/Pitch";
 import { StatsTable } from "./components/StatsTable";
 import { TacticsPanel } from "./components/TacticsPanel";
@@ -11,6 +11,10 @@ import { LadderTab } from "./components/LadderTab";
 import { PlayersTab } from "./components/PlayersTab";
 import { TransfersTab } from "./components/TransfersTab";
 import { WindowReport } from "./components/WindowReport";
+import { MatchBar } from "./components/MatchBar";
+import { PlayerPage } from "./components/PlayerPage";
+import { ClubPage } from "./components/ClubPage";
+import { Club, Player, RosterProvider } from "./links";
 import { useSimulation } from "./hooks/useSimulation";
 import { useTournament } from "./hooks/useTournament";
 import { engineLoaded, engineNotice, IN_BROWSER } from "./api";
@@ -40,13 +44,15 @@ const SPEEDS = [
   { label: "Max",  factor: Infinity },
 ];
 
-type Tab = "match" | "tournament" | "team" | "profiles" | "matches" | "evolution" | "ladder" | "players" | "transfers";
+type Tab = "match" | "tournament" | "team" | "profiles" | "matches" | "evolution" | "ladder" | "players" | "transfers"
+  | "player" | "club";
 
 /** The menu (2026-12-08; the user: "tab based graphics feel like a website rather than game. A more modern
  *  navigation?"): a side rail as in a manager game, grouped by what the page is about, with the club's card on top. */
 const TITLES: Record<Tab, string> = {
   match: "Match", tournament: "Season", team: "Team", players: "Players", transfers: "Transfers",
   matches: "Fixtures & results", profiles: "Clubs", evolution: "Evolution", ladder: "Against the engine",
+  player: "Player", club: "Club",
 };
 
 const ICONS: Record<Tab, string> = {
@@ -60,12 +66,15 @@ const ICONS: Record<Tab, string> = {
   profiles: "M4 20V9l8-5 8 5v11zM9 20v-6h6v6",
   evolution: "M4 18l5-6 4 3 7-9M15 6h5v5",
   ladder: "M4 20h16M7 20V11M12 20V6M17 20v-6",
+  player: "M12 4a4 4 0 1 0 0 8a4 4 0 1 0 0-8zM4 21a8 8 0 0 1 16 0",
+  club: "M4 20V9l8-5 8 5v11zM9 20v-6h6v6",
 };
 
-/** The page named in the address (#transfers ...), else the match. */
+/** The page named in the address (#transfers ...), else the season in the browser game and the match otherwise. */
 function fromHash(): Tab {
-  const h = window.location.hash.slice(1) as Tab;
-  return h in TITLES ? h : "match";
+  // a page of its own carries its address after the name: #player/<club>/<id>, #club/<club> (task 6.17)
+  const h = window.location.hash.slice(1).split("/")[0] as Tab;
+  return h in TITLES ? h : IN_BROWSER ? "tournament" : "match";
 }
 
 function Icon({ tab }: { tab: Tab }) {
@@ -80,12 +89,18 @@ function Icon({ tab }: { tab: Tab }) {
 export default function App() {
   // The page is in the address (#transfers ...): back and forward move between pages, a reload keeps the page.
   const [tab, setTabState] = useState<Tab>(fromHash);
+  const [route, setRoute] = useState(window.location.hash);
   const setTab = (t: Tab) => {
     if (window.location.hash.slice(1) !== t) window.history.pushState(null, "", `#${t}`);
     setTabState(t);
+    setRoute(`#${t}`);
   };
   useEffect(() => {
-    const onHash = () => setTabState(fromHash());
+    const onHash = () => {
+      setTabState(fromHash());
+      setRoute(window.location.hash);
+      window.scrollTo(0, 0);
+    };
     window.addEventListener("hashchange", onHash);
     window.addEventListener("popstate", onHash);
     return () => {
@@ -110,9 +125,9 @@ export default function App() {
   } = useSimulation(speed);
 
   const {
-    tournament, busy: tBusy, error: tError,
-    create: createTournament, clear: clearTournament, startMatch, finishMatch, advance,
-    nextSeason, setTeamTactics, setTeamStrategy, refresh: refreshTournament,
+    tournament, busy: tBusy, error: tError, checked: tChecked,
+    create: createTournament, clear: clearTournament, newGame, startMatch, finishMatch, advance,
+    nextSeason, nextDay, setTeamTactics, setTeamStrategy, refresh: refreshTournament,
   } = useTournament();
 
   // A Match-tab change to the user's side is stored by the engine at once, so
@@ -140,6 +155,44 @@ export default function App() {
       void finishMatch();
     }
   }, [matchFinished, awaitingResult, tBusy, finishMatch]);
+
+  // Task 6.20 (the user: "the game opens with a home vs away match. This is confusing to a gamer, who would expect
+  // his first match instead"): with a season under way the Match page shows the user's own match. leagueShown: a
+  // league match of his is on the page (live or over); until then the page loads it by itself.
+  const [leagueShown, setLeagueShown] = useState(false);
+  const loadingMatch = useRef(false);
+  const playMyMatch = useCallback(async () => {
+    const next = await startMatch();
+    if (next) {
+      await loadServerMatch();
+      leagueMatchLive.current = true;
+      setLeagueShown(true);
+    }
+    return next;
+  }, [startMatch, loadServerMatch]);
+  useEffect(() => {
+    if (tab !== "match" || !tournament || tBusy || leagueShown || loadingMatch.current) return;
+    if (tournament.window_open || tournament.finished) return;
+    if (tournament.user_match_live) {               // loaded already (a reload of the page): adopt it
+      loadingMatch.current = true;
+      void loadServerMatch().then(() => {
+        leagueMatchLive.current = true;
+        setLeagueShown(true);
+      }).finally(() => { loadingMatch.current = false; });
+    } else if (tournament.user_match_pending
+      // not while the last matchday is still training (its games run behind the user's match on this one's)
+      && !(tournament.sim_job?.running && tournament.sim_job.matchday !== tournament.current_matchday)) {
+      loadingMatch.current = true;
+      void playMyMatch().finally(() => { loadingMatch.current = false; });
+    }
+  }, [tab, tournament, tBusy, leagueShown, loadServerMatch, playMyMatch]);
+  // A game kept from before opens on its match; before the first game, the start screen (the Season page).
+  const openedOnce = useRef(false);
+  useEffect(() => {
+    if (openedOnce.current || !tChecked) return;
+    openedOnce.current = true;
+    if (tournament && !window.location.hash) setTabState("match");
+  }, [tChecked, tournament]);
 
   function handleTeamTactic(
     teamId: number,
@@ -274,8 +327,10 @@ export default function App() {
     const rating = tournament?.player_ratings?.[p.name];
     const rated = rating === undefined ? "" : ` (${rating >= 0 ? "+" : ""}${rating.toFixed(2)})`;
     const where = tournament?.personal || tournament?.ladder ? `, ${p.position}${rated}` : "";
-    return `${p.team_id === state.home_team.team_id ? "🔵" : "🔴"} ${p.name}${where}`;
+    return <>{p.team_id === state.home_team.team_id ? "🔵" : "🔴"} <Player name={p.name} />{where}</>;
   })();
+  // the page of a player or a club (task 6.17): #player/<club>/<id>, #club/<club>
+  const routeArgs = route.slice(1).split("/").slice(1).map((x) => Number(x));
 
   const userTeam = tournament?.teams.find((t) => t.team_id === tournament.user_team_id);
   const place = (() => {
@@ -295,12 +350,16 @@ export default function App() {
   ];
 
   return (
+    <RosterProvider enabled={tournament?.ladder === true}
+      version={`${tournament?.season}-${tournament?.current_matchday}-${tournament?.window_open}-${tournament?.window_day}-${tournament?.user_team_id}`}>
     <div className="shell" style={kitVars(state?.home_team.kit, state?.away_team.kit)}>
     <nav className="rail" aria-label="Menu">
-      <div className="rail-brand"><span className="rail-ball">⚽</span> Football</div>
+      <div className="rail-brand"><span className="rail-ball">⚽</span> Football
+        {import.meta.env.VITE_GAME_VERSION && <span className="rail-version">{import.meta.env.VITE_GAME_VERSION}</span>}
+      </div>
       {tournament && userTeam && (
         <div className="rail-club">
-          <div className="rail-club-name">{userTeam.name}</div>
+          <div className="rail-club-name"><Club name={userTeam.name} /></div>
           <div className="rail-club-meta">
             {tournament.divisions.length > 1 ? `League ${userTeam.division} · ` : ""}Season {tournament.season}
           </div>
@@ -325,10 +384,10 @@ export default function App() {
       <div className="hud">
         <h1>{TITLES[tab]}</h1>
         <div className="hud-meta">
-          {tournament && userTeam && <span>{userTeam.name}{tournament.divisions.length > 1
+          {tournament && userTeam && <span><Club name={userTeam.name} />{tournament.divisions.length > 1
             ? ` · League ${userTeam.division}` : ""} · Season {tournament.season} · Matchday{" "}
             {Math.min(tournament.current_matchday, tournament.matchdays)}/{tournament.matchdays}</span>}
-          {tournament?.window_open && <span className="hud-chip">Transfer window open</span>}
+          {tournament?.window_open && <span className="hud-chip">Transfer window{tournament.window_day ? `: day ${tournament.window_day} of ${tournament.window_days ?? 7}` : " open"}</span>}
         </div>
       </div>
 
@@ -340,7 +399,7 @@ export default function App() {
       {tab === "evolution" ? (
         <EvolutionTab season={tournament?.season ?? 0} />
       ) : tab === "transfers" ? (
-        <TransfersTab season={tournament?.season ?? 0} windowOpen={tournament?.window_open ?? false}
+        <TransfersTab season={tournament?.season ?? 0} windowOpen={tournament?.window_open ?? false} day={tournament?.window_day}
           onChange={() => void refreshTournament()} />
       ) : tab === "players" ? (
         <PlayersTab season={tournament?.season ?? 0} matchday={tournament?.current_matchday ?? 0} />
@@ -357,6 +416,10 @@ export default function App() {
         />
       ) : tab === "profiles" ? (
         <ProfilesTab tournament={tournament} />
+      ) : tab === "player" && routeArgs.length === 2 && routeArgs.every(Number.isFinite) ? (
+        <PlayerPage club={routeArgs[0]} id={routeArgs[1]} />
+      ) : tab === "club" && routeArgs.length === 1 && Number.isFinite(routeArgs[0]) ? (
+        <ClubPage club={routeArgs[0]} />
       ) : tab === "tournament" ? (
         <>
         {tournament?.personal && tournament.season > 1 && (
@@ -371,18 +434,23 @@ export default function App() {
             // Load the fixture server-side FIRST, then adopt it, then switch
             // tabs -- otherwise the Match tab renders the previous match for a
             // frame and the user sees the wrong teams.
-            const next = await startMatch();
-            if (next) {
-              await loadServerMatch();
-              leagueMatchLive.current = true;
-              setTab("match");
-            }
+            if (tournament?.user_match_live && leagueShown) setTab("match");   // on already: loading it again restarts it
+            else if (await playMyMatch()) setTab("match");
           }}
           onAdvance={() => void advance()}
           onNextSeason={() => void nextSeason()}
+          onNextDay={() => void nextDay()}
+          ready={tChecked}
+          onNewGame={IN_BROWSER ? (mode, club) => {
+            leagueMatchLive.current = false;
+            setLeagueShown(false);
+            reset();
+            void newGame(mode, club).then((t) => { if (t) setTab("match"); });
+          } : undefined}
           onNew={() => {
             if (window.confirm("Start a new tournament? This one will be lost.")) {
               leagueMatchLive.current = false;
+              setLeagueShown(false);
               void clearTournament().then(reset);
             }
           }}
@@ -391,17 +459,35 @@ export default function App() {
       ) : (
       <>
 
+      {tournament && (
+        <MatchBar
+          tournament={tournament}
+          busy={tBusy}
+          shown={leagueShown}
+          over={state?.finished === true}
+          onNextMatch={() => void playMyMatch()}
+          onSeason={() => setTab("tournament")}
+          onTransfers={() => setTab("transfers")}
+          onNextDay={() => void nextDay()}
+        />
+      )}
       <div className="controls">
         <button
           type="button"
           className={`btn ${isRunning ? "btn-pause" : "btn-play"}`}
           onClick={handlePlayPause}
+          disabled={leagueShown && state?.finished === true}
         >
-          {isRunning ? "⏸ Pause" : status === "idle" ? "▶ Start" : "▶ Resume"}
+          {isRunning ? "⏸ Pause"
+            : leagueShown && (state?.tick ?? 0) <= 1 ? "▶ Kick off"
+            : status === "idle" ? "▶ Start" : "▶ Resume"}
         </button>
-        <button type="button" className="btn btn-reset" onClick={reset}>
-          ↺ Reset
-        </button>
+        {/* A league match cannot be reset: that would give up a losing position (and load a practice match). */}
+        {!leagueShown && (
+          <button type="button" className="btn btn-reset" onClick={reset}>
+            ↺ Reset
+          </button>
+        )}
 
         <div className="speed-group">
           {SPEEDS.map((s, i) => (
@@ -420,7 +506,7 @@ export default function App() {
       <div className="scoreboard">
         <div className="score-team home">
           <span className="team-dot home-dot" />
-          {state?.home_team.name ?? "Home FC"}
+          {state ? <Club name={state.home_team.name} /> : "Home FC"}
         </div>
         <div className="score-goals">
           <span className="goal-count">{homeGoals}</span>
@@ -428,7 +514,7 @@ export default function App() {
           <span className="goal-count">{awayGoals}</span>
         </div>
         <div className="score-team away">
-          {state?.away_team.name ?? "Away FC"}
+          {state ? <Club name={state.away_team.name} /> : "Away FC"}
           <span className="team-dot away-dot" />
         </div>
       </div>
@@ -512,7 +598,7 @@ export default function App() {
                   {String(Math.floor((e.tick / 30) % 60)).padStart(2, "0")}
                 </span>
                 <span className="log-detail">{e.detail}</span>
-                {e.player_name && <span className="log-player">{e.player_name}</span>}
+                {e.player_name && <span className="log-player"><Player name={e.player_name} /></span>}
               </li>
             ))}
           </ul>
@@ -539,5 +625,6 @@ export default function App() {
       )}
     </main>
     </div>
+    </RosterProvider>
   );
 }

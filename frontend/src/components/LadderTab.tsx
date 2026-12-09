@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { apiFetch } from "../api";
+import { Club, Player } from "../links";
 
 /** The training ladder (2026-11-30): every club against the engine, full matches at the start and after every season,
  * and the players each club released in its drafts. */
@@ -81,7 +82,7 @@ export function LadderTab({ season, matchday }: { season: number; matchday: numb
               return (
                 <tr key={c.team_id} className={c.is_user ? "user-row" : undefined}>
                   <td>{i + 1}</td>
-                  <td>{c.name}{c.is_user ? " (you)" : ""}</td>
+                  <td><Club name={c.name} />{c.is_user ? " (you)" : ""}</td>
                   <td>{c.division}</td>
                   <td className="small">{c.is_user ? "you (tactics)" : c.style}</td>
                   {data.labels.map((l, k) => <td key={l}>{sign(c.judge[k]?.[show])}</td>)}
@@ -105,8 +106,8 @@ export function LadderTab({ season, matchday }: { season: number; matchday: numb
         <ul className="small">
           {data.clubs.flatMap((c) => c.drafts.map((d) => (
             <li key={`${c.team_id}-${d.season}`}>
-              Season {d.season}, <b>{c.name}</b>{c.is_user ? " (you)" : ""}: released{" "}
-              {d.released.map((r) => `${r.name} (${r.position}, ${sign(r.rating)})`).join(", ")}
+              Season {d.season}, <b><Club name={c.name} /></b>{c.is_user ? " (you)" : ""}: released{" "}
+              {d.released.map((r, i) => <span key={i}>{i > 0 && ", "}<Player name={r.name} /> ({r.position}, {sign(r.rating)})</span>)}
             </li>
           )))}
         </ul>

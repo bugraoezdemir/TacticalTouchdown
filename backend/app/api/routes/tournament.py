@@ -773,6 +773,45 @@ def players(scope: str = "season") -> dict:
                 "players": PS.table(_ladder, scope)}
 
 
+def _window_days():
+    if not LADDER:
+        return None
+    from ...ladder import transfers as TR
+    return TR.DAYS
+
+
+def _ladder_page(fn):
+    _require()
+    if not LADDER or _ladder is None:
+        raise HTTPException(status_code=404, detail="Not the training ladder")
+    with _save_lock:
+        try:
+            return fn(_ladder)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc.args[0] if exc.args else exc)) from None
+
+
+@router.get("/roster")
+def roster() -> dict:
+    """Every player's and club's name with where its page is (task 6.17: names are links everywhere)."""
+    from ...ladder import pages
+    return _ladder_page(pages.roster)
+
+
+@router.get("/player")
+def player_page(club: int, id: int) -> dict:
+    """A player's page (task 6.17): his rating and its parts, skills, mind, statistics and past seasons."""
+    from ...ladder import pages
+    return _ladder_page(lambda L: pages.player(L, club, id))
+
+
+@router.get("/club")
+def club_page(club: int) -> dict:
+    """A club's page (task 6.17): its standing, statistics this season and every past season, and its squad."""
+    from ...ladder import pages
+    return _ladder_page(lambda L: pages.club(L, club))
+
+
 class BuyRequest(BaseModel):
     club_index: int
     id: int
@@ -820,6 +859,25 @@ def transfers_sell(req: SellRequest) -> dict:
     """The user offers one of his players to the AI clubs: the club that wants him most makes an offer (answered with
     /transfers/offer)."""
     return _ladder_transfers(lambda TR: TR.user_offer(_ladder, req.id))
+
+
+class BidRequest(BaseModel):
+    club_index: int
+    id: int
+    money: float
+
+
+@router.post("/transfers/bid")
+def transfers_bid(req: BidRequest) -> dict:
+    """The user offers money for another club's player (task 6.18): at the asking price he buys him at once; below
+    it the club answers in the evening."""
+    return _ladder_transfers(lambda TR: TR.user_bid(_ladder, req.club_index, req.id, req.money))
+
+
+@router.post("/transfers/next-day")
+def transfers_next_day() -> dict:
+    """The window's next day (task 6.18): the evening's answers, the asking prices move, the next morning's offers."""
+    return _ladder_transfers(lambda TR: TR.next_day(_ladder))
 
 
 @router.post("/transfers/offer")
@@ -1022,6 +1080,12 @@ def _to_dto(tournament: Tournament) -> TournamentDTO:
         ladder=LADDER and _ladder is not None,
         yardstick=LADDER and _ladder is not None and _ll_yardstick(),
         window_open=LADDER and _ladder is not None and bool((_ladder.get("window") or {}).get("open")),
+        window_day=(None if not (LADDER and _ladder is not None and (_ladder.get("window") or {}).get("open"))
+                    else _ladder["window"].get("day")),
+        window_days=_window_days(),
+        window_done=LADDER and _ladder is not None and bool((_ladder.get("window") or {}).get("done")),
+        user_match_live=(_live_fixture is not None and simulation._state is not None
+                         and not simulation._state.finished),
         player_ratings=_player_ratings(),
         strategy=_strategy(),
     )

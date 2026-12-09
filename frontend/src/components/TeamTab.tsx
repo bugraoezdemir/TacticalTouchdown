@@ -6,6 +6,7 @@ import { ATTACKING, DEFENDING, SHAPE } from "./TacticsPanel";
 import type { Action } from "./TacticsPanel";
 import { KitSwatch, sliderTitle, tone } from "./ProfilesTab";
 import { EvolutionTab } from "./EvolutionTab";
+import { Club, Player } from "../links";
 
 const MIN = 0.5;
 const MAX = 2.0;
@@ -328,7 +329,7 @@ export function TeamTab({ tournament, busy, onTactics, onStrategy }: Props) {
     <div className="team-page">
       <div className="team-head">
         <h2>
-          <KitSwatch kit={team.kit} />{team.name}
+          <KitSwatch kit={team.kit} /><Club name={team.name} />
           {editable ? <span className="team-badge">your team</span>
             : <span className="team-badge readonly">view only</span>}
         </h2>
@@ -422,7 +423,7 @@ export function TeamTab({ tournament, busy, onTactics, onStrategy }: Props) {
 
           {player && (
             <div className="player-card">
-              <h4>#{player.slot + 1} {player.name ? `${player.name}, ` : ""}{player.position}
+              <h4>#{player.slot + 1} {player.name ? <><Player name={player.name} />, </> : ""}{player.position}
                 {player.rating != null && <span className="muted"> (rating {player.rating >= 0 ? "+" : ""}{player.rating.toFixed(2)})</span>}
                 {player.moved && <span className="team-badge">own station</span>}
                 {hasRun(player) && <span className="team-badge">run</span>}</h4>
@@ -497,7 +498,7 @@ export function TeamTab({ tournament, busy, onTactics, onStrategy }: Props) {
               >
                 <td className="muted">{p.slot + 1}</td>
                 <td>{p.position}</td>
-                {p.name !== undefined && p.name !== "" && <td>{p.name}</td>}
+                {p.name !== undefined && p.name !== "" && <td><Player name={p.name} /></td>}
                 {p.name !== undefined && p.name !== "" && (
                   <td>{p.rating == null ? "—" : `${p.rating >= 0 ? "+" : ""}${p.rating.toFixed(2)}`}</td>
                 )}
