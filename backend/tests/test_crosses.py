@@ -56,7 +56,11 @@ def test_crossing_slider_scales_crosses_only():
             assert np.isclose(b.context, a.context)
 
 
-def test_lofted_slider_trades_air_against_ground():
+def test_lofted_slider_trades_air_against_ground(monkeypatch):
+    """The old rule (FB_LOFTED_BLOCKED=0): Lofted on every ball in the air,
+    1 / Lofted on every ball on the ground."""
+    import app.engine.decisions.on_ball as ob
+    monkeypatch.setattr(ob, "LOFTED_BLOCKED", False)
     state = build_test_state()
     carrier = _wide_carrier(state, 60.0)
     base = _scored(state, carrier)
@@ -69,6 +73,28 @@ def test_lofted_slider_trades_air_against_ground():
             assert np.isclose(b.context, 1.6 * a.context)
         else:
             assert np.isclose(b.context, a.context / 1.6)
+
+
+def test_lofted_slider_acts_only_as_far_as_the_ground_is_blocked():
+    """The user's rule (2026-11-05): a ball in the air is there to get a pass
+    through that would not go along the ground. Lofted ^ blocked on balls in
+    the air, blocked = 1 - the ground route's survival; ground balls untouched."""
+    import app.engine.decisions.on_ball as ob
+    assert ob.LOFTED_BLOCKED
+    state = build_test_state()
+    carrier = _wide_carrier(state, 60.0)
+    base = _scored(state, carrier)
+    state.home_team.tactics.lofted = 1.6
+    airy = _scored(state, carrier)
+    seen = 0
+    for a, b in zip(base, airy):
+        if a.kind == "pass" and a.vz > 0 and not a.is_clearance:
+            seen += 1
+            assert b.ground_lane is not None
+            assert np.isclose(b.context, a.context * 1.6 ** (ob.LOFTED_BLOCKED_GAIN * (1.0 - b.ground_lane)))
+        else:
+            assert np.isclose(b.context, a.context)
+    assert seen > 0
 
 
 def test_a_player_override_beats_the_team_setting():
@@ -88,7 +114,11 @@ def test_clearing_headers_only_in_his_own_half():
     own_goal_x = 0.0 if team.direction == 1 else 105.0
     defender.pos = np.array([abs(own_goal_x - 10.0), 20.0])
     clears = _clearing_headers(defender, state, team, [])
-    assert len(clears) == 2                     # into touch, and behind for a corner
+    # into touch, and behind for a corner; with facing also headed away the
+    # way he faces (on_ball.HEAD_AWAY)
+    from app.engine import kinematics
+    from app.engine.decisions.on_ball import HEAD_AWAY
+    assert len(clears) == (3 if kinematics.FACING and HEAD_AWAY else 2)
     assert all(c.is_clearance and c.recipient_id is None for c in clears)
     defender.pos = np.array([abs(own_goal_x - 80.0), 20.0])
     assert _clearing_headers(defender, state, team, []) == []

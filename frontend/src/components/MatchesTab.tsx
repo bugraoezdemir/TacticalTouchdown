@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { StatsTable } from "./StatsTable";
 import type { Fixture, PlayerStatsDTO, Tournament } from "../types/simulation";
+import { Player } from "../links";
 
 interface Props {
   tournament: Tournament | null;
@@ -66,7 +67,7 @@ function PlayerTable({ rows, title }: { rows: PlayerStatsDTO[]; title: string })
         <tbody>
           {sorted.map((p) => (
             <tr key={p.slot}>
-              <td className="player-name">{p.name}</td>
+              <td className="player-name"><Player name={p.name} /></td>
               <td className="muted">{p.position}</td>
               {COLUMNS.map((c) => (
                 <td key={c.key} className={c.bad?.(p) ? "stat-bad" : undefined}>
@@ -109,7 +110,6 @@ export function MatchesTab({ tournament }: Props) {
 
   return (
     <div className="matches-tab">
-      <h2>Matches</h2>
       <p className="muted">
         Every played fixture. Click one for team and player statistics —
         highlighted cells are the ones the adaptation rules react to.

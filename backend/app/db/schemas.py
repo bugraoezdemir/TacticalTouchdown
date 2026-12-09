@@ -21,6 +21,7 @@ class PlayerDTO(BaseModel):
     tactical: str
     pos: list[float]
     velocity: list[float]
+    facing: list[float] | None = None   # unit vector, where his body faces
     speed: float
     strength: float
     intelligence: float
@@ -76,7 +77,22 @@ class TeamTacticsDTO(BaseModel):
     press_aggression: float = 1.0
     man_marking: float = 1.0
     wing_attacks: float = 1.0
+    defensive_depth: float = 1.0
+    offensive_depth: float = 1.0
     formation: str = "4-4-2"
+    # Slots the user has moved: [slot, x, y] in formation coordinates.
+    custom_slots: list[list[float]] = []
+    # The user's runs (Team page arrows): [slot, dx, dy], metres from the
+    # player's station, attacking right.
+    custom_runs: list[list[float]] = []
+
+
+class KitDTO(BaseModel):
+    """What a side wears (engine.models.Kit): "#rrggbb" colours and how the
+    second one shows -- plain (a ring), stripe or halves."""
+    shirt: str = "#42a5f5"
+    trim: str = "#1565c0"
+    pattern: str = "plain"
 
 
 class TeamDTO(BaseModel):
@@ -85,6 +101,7 @@ class TeamDTO(BaseModel):
     players: list[PlayerDTO]
     direction: int
     tactics: TeamTacticsDTO
+    kit: KitDTO = KitDTO()
 
 
 class PlayerBiasUpdate(BaseModel):
@@ -135,6 +152,8 @@ class TacticsUpdate(BaseModel):
     press_aggression: float | None = None
     man_marking: float | None = None
     wing_attacks: float | None = None
+    defensive_depth: float | None = None
+    offensive_depth: float | None = None
     formation: str | None = None
     players: list[PlayerBiasUpdate] = []
 
@@ -150,10 +169,17 @@ class MatchEventDTO(BaseModel):
 
 class TeamStatsDTO(BaseModel):
     possession_ticks: int = 0
+    possession_own_half_ticks: int = 0
+    possession_opp_half_ticks: int = 0
+    possession_final_third_ticks: int = 0
     passes: int = 0
     passes_completed: int = 0
+    interceptions: int = 0
     shots: int = 0
     shots_on_target: int = 0
+    shots_blocked: int = 0
+    shots_off_target: int = 0
+    offsides: int = 0
     goals: int = 0
     corners: int = 0
     throw_ins: int = 0
@@ -197,6 +223,9 @@ class GameStateDTO(BaseModel):
     home_score: int
     away_score: int
     restart_pause: int = 0
+    # A goal kick / throw-in being set up on the run (engine.restart_runs):
+    # what the viewer is waiting for, in words; None in open play.
+    restart_setup: str | None = None
     finished: bool = False
     # Minutes elapsed within the current half, on the displayed 0-45 scale.
     # Served by the backend so the tick->minute mapping lives in exactly one
@@ -243,6 +272,38 @@ class TournamentPlayerBiasDTO(BaseModel):
     bias_wing_attacks: float | None = None
 
 
+class SquadPlayerDTO(BaseModel):
+    """One of a team's eleven as a match would field them (tournament.squad_of).
+    Attributes are on the 0-100 quality scale; x, y is the kick-off station in
+    metres with the team attacking to the right (x = 105 is the goal it
+    attacks)."""
+    slot: int
+    position: str
+    speed: float
+    strength: float
+    intelligence: float
+    passing: float
+    shooting: float
+    dribbling: float
+    goalkeeping: float
+    x: float
+    y: float
+    # Where the formation itself would put him (no custom station), and
+    # whether he has been moved.
+    default_x: float = 0.0
+    default_y: float = 0.0
+    moved: bool = False
+    # His run arrow, metres from x, y (attacking right), or None.
+    run_dx: float | None = None
+    run_dy: float | None = None
+    # Stored per-player slider overrides for this slot, by slider (e.g. "shoot").
+    overrides: dict[str, float] = {}
+    # Personal minds (WP10): his name, role and current rating (this season so far, else the last one).
+    name: str = ""
+    role: str = ""
+    rating: float | None = None
+
+
 class TournamentTeamDTO(BaseModel):
     team_id: int
     name: str
@@ -251,6 +312,17 @@ class TournamentTeamDTO(BaseModel):
     tactics: TeamTacticsDTO
     # Stored per-player overrides, one entry per slot that has any.
     player_biases: list[TournamentPlayerBiasDTO] = []
+    kit: KitDTO = KitDTO()
+    division: int = 1
+    # The league of each season so far, current one last.
+    division_history: list[int] = []
+    # Its frozen mind and its present tactics, in a few words and in full.
+    mind_label: str = ""
+    mind_how: str = ""
+    tactics_label: str = ""
+    tactics_how: str = ""
+    # The eleven, slot order (formation order).
+    squad: list[SquadPlayerDTO] = []
 
 
 class FixtureDTO(BaseModel):
@@ -263,6 +335,7 @@ class FixtureDTO(BaseModel):
     home_goals: int
     away_goals: int
     involves_user: bool
+    division: int = 1
     # Present once the match has been played. None for a fixture recorded
     # without stats (only the table-only tests do that).
     stats: MatchStatsDTO | None = None
@@ -284,6 +357,32 @@ class TableRowDTO(BaseModel):
     goal_difference: int
     points: int
     is_user: bool
+
+
+class DivisionDTO(BaseModel):
+    division: int
+    name: str
+    table: list[TableRowDTO]
+
+
+class SliderChangeDTO(BaseModel):
+    team_id: int
+    name: str
+    slider: str
+    old: float
+    new: float
+    # What was done to the side: "varied", "crossed with Rostock", "made fresh: ...".
+    kind: str = ""
+
+
+class SeasonDTO(BaseModel):
+    """A finished season: final tables, who went up and down, and the sliders
+    the varied sides changed."""
+    season: int
+    divisions: list[DivisionDTO]
+    promoted: list[int]
+    relegated: list[int]
+    changes: list[SliderChangeDTO]
 
 
 class SimJobDTO(BaseModel):
@@ -309,12 +408,52 @@ class TournamentDTO(BaseModel):
     finished: bool
     teams: list[TournamentTeamDTO]
     fixtures: list[FixtureDTO]
+    # The user's league.
     table: list[TableRowDTO]
+    season: int = 1
+    divisions: list[DivisionDTO] = []
+    history: list[SeasonDTO] = []
     # True when the user's fixture for the current matchday is still unplayed,
     # so the UI knows whether Advance is blocked on the human.
     user_match_pending: bool
     # None when no Advance has ever been started this session.
     sim_job: SimJobDTO | None = None
+    # Personal minds (WP10): on in this league; every player's current rating by name.
+    personal: bool = False
+    # The training ladder (FB_LADDER=1, 2026-11-30): learning minds, the table against the engine at /tournament/ladder.
+    ladder: bool = False
+    yardstick: bool = False     # the ladder's judgement against the engine runs (TL_YARDSTICK=1; v0.1.0)
+    window_open: bool = False   # the ladder's transfer window is open: next-season starts the season (v0.1.0)
+    window_day: int | None = None   # the window's day (1 .. transfers.DAYS) while it is open (task 6.18)
+    window_days: int | None = None  # transfers.DAYS
+    window_done: bool = False       # the window's days are over: only closing it (next-season) is left
+    # the user's league match is loaded in the live slot and not over (task 6.20): the Match page adopts it instead of
+    # loading the fixture again, which would restart it
+    user_match_live: bool = False
+    player_ratings: dict[str, float] = {}
+    # The ladder's strategy functions (2026-12-03): None outside the ladder.
+    strategy: StrategyDTO | None = None
+
+
+class StrategyDTO(BaseModel):
+    """The strategy functions of the training ladder: what each club is rewarded for besides the result."""
+    # False when this game learns from the result alone (TL_STRATEGY off): the weights are then kept but unused.
+    enabled: bool = False
+    # The strategy's weight beside the result's 1.
+    share: float = 0.0
+    # Part name -> what it measures, in words.
+    parts: dict[str, str] = {}
+    # Preset name -> weights.
+    presets: dict[str, dict[str, float]] = {}
+    max_weight: float = 2.0
+    # Team id -> weights ({} = the result alone).
+    clubs: dict[int, dict[str, float]] = {}
+
+
+class StrategyUpdate(BaseModel):
+    """The user's club's strategy weights; a part left out is 0."""
+    team_id: int
+    weights: dict[str, float] = {}
 
 
 class TournamentCreate(BaseModel):
@@ -322,9 +461,31 @@ class TournamentCreate(BaseModel):
     user_team_index: int = 0
 
 
+class SlotMoveDTO(BaseModel):
+    """Put one player's kick-off station at (x, y): metres, attacking right."""
+    slot: int
+    x: float
+    y: float
+
+
+class RunSetDTO(BaseModel):
+    """Draw one player's run: from his kick-off station to (x, y), metres,
+    attacking right. A run shorter than 2 m removes it."""
+    slot: int
+    x: float
+    y: float
+
+
 class TournamentTacticsUpdate(BaseModel):
     """Tactics are owned by the TEAM and persist across matches."""
     team_id: int
+    # Custom formation: move one player, or put every station back.
+    move_slot: SlotMoveDTO | None = None
+    reset_slots: bool = False
+    # Runs (arrows): draw one, remove one (by slot), or remove them all.
+    set_run: RunSetDTO | None = None
+    clear_run: int | None = None
+    reset_runs: bool = False
     shoot: float | None = None
     pass_: float | None = None
     dribble: float | None = None
@@ -346,6 +507,8 @@ class TournamentTacticsUpdate(BaseModel):
     press_aggression: float | None = None
     man_marking: float | None = None
     wing_attacks: float | None = None
+    defensive_depth: float | None = None
+    offensive_depth: float | None = None
     # Per-player overrides to store. A slot listed here REPLACES whatever was
     # stored for it, so clearing an override is sending that slot with every
     # value None.

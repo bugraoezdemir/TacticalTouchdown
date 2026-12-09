@@ -1,3 +1,5 @@
+import os
+
 import numpy as np
 
 # ── Pitch ─────────────────────────────────────────────────────────────────────
@@ -70,12 +72,15 @@ DRIBBLE_SPEED    = 0.14   # ~4 m/s   – tap away from feet, carries 1.6 m
 # and it meant a 16 m/s pass carried 342 m on a 105 m pitch. The ball could
 # never stop in play, so it always reached a touchline and NO ball was ever
 # collected while still moving.
-BALL_FRICTION_COEFF    = 0.00500  # 4.5 m/s^2; a 20 m/s pass carries ~44 m
-SHOT_FRICTION_COEFF    = 0.00889  # 8.0 m/s^2; a 33 m/s shot carries ~67 m
+# FB_BALL_DECEL_SCALE (test switch, 2026-11-26): scales all three rolling decelerations below; 1 = as now. The
+# planning code (candidates, interception, fb_core) reads these same constants, so it stays consistent.
+BALL_DECEL_SCALE       = float(os.environ.get("FB_BALL_DECEL_SCALE", "1"))
+BALL_FRICTION_COEFF    = 0.00500 * BALL_DECEL_SCALE  # 4.5 m/s^2; a 20 m/s pass carries ~44 m
+SHOT_FRICTION_COEFF    = 0.00889 * BALL_DECEL_SCALE  # 8.0 m/s^2; a 33 m/s shot carries ~67 m
 # Same surface as a pass, because it IS the same surface -- a dribble touch is
 # just a gentle roll. At 4.5 m/s^2 a 4.2 m/s touch dies after 1.8 m, which is a
 # player knocking it ahead of himself.
-DRIBBLE_FRICTION_COEFF = 0.00500  # 4.5 m/s^2; a touch carries ~1.8 m
+DRIBBLE_FRICTION_COEFF = 0.00500 * BALL_DECEL_SCALE  # 4.5 m/s^2; a touch carries ~1.8 m
 BALL_STOP_THRESHOLD    = 0.04    # m/tick below which ball is stationary
 
 # ── Penalty area (real dimensions: 16.5 m deep, 40.32 m wide) ─────────────────
@@ -203,7 +208,16 @@ GK_SPEED           = 0.19    # GK overall movement speed
 # Under this law "how soon can he get there" is exact (kinematics.reach_ticks),
 # so decisions and movement cannot disagree.
 # Switched by FB_INERTIA (off by default).
-PLAYER_TAU          = 0.6 * TICK_RATE   # ticks
+# FB_MOMENTUM_SCALE (test switch, 2026-11-26, the user's momentum idea): 1 = as now; 0.5 = half the momentum: the
+# relaxation time PLAYER_TAU and the braking time BRAKE_TAU halved, grip and the facing turn rate doubled.
+MOMENTUM_SCALE      = float(os.environ.get("FB_MOMENTUM_SCALE", "1"))
+# Its three parts, each its own switch for the split test (2026-11-26): FB_TAU_SCALE (how quickly he reaches the
+# speed he wants, PLAYER_TAU), FB_GRIP_SCALE (braking and cutting: BRAKE_TAU x, grip /), FB_FACE_SCALE (how fast he
+# turns his body: FACE_TURN_PER_S /). Each defaults to FB_MOMENTUM_SCALE.
+TAU_SCALE           = float(os.environ.get("FB_TAU_SCALE", str(MOMENTUM_SCALE)))
+GRIP_SCALE          = float(os.environ.get("FB_GRIP_SCALE", str(MOMENTUM_SCALE)))
+FACE_SCALE          = float(os.environ.get("FB_FACE_SCALE", str(MOMENTUM_SCALE)))
+PLAYER_TAU          = 0.6 * TICK_RATE * TAU_SCALE   # ticks
 # Stopping on a spot: aim at (gap / ARRIVE_TAUS x tau), capped -- with this
 # damping he settles on it without circling it (overshoot ~4% at 2.0).
 ARRIVE_TAUS         = 2.0
@@ -216,12 +230,48 @@ ARRIVE_TAUS         = 2.0
 # top speed (8 m/s^2 for a 7 m/s player). A jogger stops and cuts sharply; a
 # sprinter is committed. Pushing on in his running direction stays the law
 # above, which matches real sprint starts.
-BRAKE_TAU           = 0.3 * TICK_RATE   # ticks
-GRIP_TOP_PER_S      = 1.13
+BRAKE_TAU           = 0.3 * TICK_RATE * GRIP_SCALE   # ticks
+GRIP_TOP_PER_S      = 1.13 / GRIP_SCALE
 # Running at a point off to one side, he eases off to the speed at which his
 # grip can still bend his run onto it (kinematics.corner_speed) -- but never
 # below this share of his top speed.
 CORNER_MIN_SHARE    = 0.3
+# Facing (FB_FACING, kinematics.FACING). A player faces a direction of his
+# own, and turns it at most FACE_TURN_PER_S rad a second standing (180 degrees
+# in about 0.8 s), down to FACE_TURN_MIN_SHARE of that at top speed: a body
+# moving fast is committed. He runs at full pace only within FACE_FREE_RAD of
+# where he faces; further round his top falls linearly to FACE_BACK_SHARE
+# straight backwards (a backpedal). He faces where he wants to run once that
+# is more than FACE_RUN_SHARE of his top; slower, he watches the ball.
+# He kicks (passes, shoots, heads) only within KICK_CONE_RAD of his facing:
+# anywhere else he must turn first, with the ball, and that takes the ticks.
+# Chosen 2026-11-03 so a standing man turning to chase a ball behind him loses
+# ~0.25 s (7-8 ticks) against no facing (7.5 rad/s and 0.4 lost 0.1 s).
+FACE_TURN_PER_S     = float(os.environ.get("FB_FACE_TURN_PER_S", "8.0")) / FACE_SCALE
+FACE_TURN_MIN_SHARE = float(os.environ.get("FB_FACE_TURN_MIN_SHARE", "0.2"))
+FACE_FREE_RAD       = float(np.radians(45.0))
+FACE_BACK_SHARE     = 0.25
+FACE_RUN_SHARE      = 0.55
+KICK_CONE_RAD       = float(np.radians(70.0))
+# A receiver opens his body before the ball arrives: he faces between the ball
+# and the goal he attacks, turned from the ball by at most this, so the ball
+# stays inside his kick cone.
+RECEIVE_OPEN_RAD    = float(np.radians(55.0))
+# Bodies (FB_BODIES, physics.resolve_bodies). A player is a disc of
+# BODY_RADIUS: two never overlap -- pushed apart, sharing the speed they closed
+# at, as equal masses -- and he cannot reach a ball below BODY_REACH_HEIGHT
+# through another player's body, so a man behind the receiver or the dribbler
+# cannot get at it. Above that height nobody is in the way; who stands where
+# decides it.
+BODY_RADIUS         = 0.3    # m
+BODY_REACH_HEIGHT   = 1.0    # m
+BODY_PASSES         = 3      # relaxation passes per tick
+# Taking the ball (FB_GATHER). Won or received, the ball stays where his foot
+# met it -- up to his reach away -- and he brings it to his feet at up to
+# BALL_GATHER_PER_TICK, instead of it appearing there. Turning with the ball
+# he keeps moving, along his turning facing at TURN_CARRY_SHARE of his pace.
+BALL_GATHER_PER_TICK = 0.35   # m a tick (about 10 m/s)
+TURN_CARRY_SHARE     = 0.5
 # Choosing to run slower (under grip: speed costs agility).
 # The receiver of a pass is told WHERE (the pass point) and decides how fast:
 # when no opponent can contest the point, he runs at the slowest pace that
@@ -526,6 +576,7 @@ def rust_constants() -> dict[str, float]:
         "STICKY_BONUS", "OFFSIDE_FADE_DISTANCE", "OFFSIDE_MIN_FACTOR",
         "ZONE_CENTRAL_HALF_WIDTH", "PENALTY_AREA_DEPTH", "PENALTY_AREA_TOP",
         "PENALTY_AREA_BOTTOM", "PASS_TICKS_BASE", "PASS_TICKS_PER_M", "PASS_SPEED_MIN",
+        "READ_SHIFT_TICKS", "READ_WIDTH_TICKS", "READ_PRESSER_SIDE_RISK", "READ_PRESSER_AHEAD_RISK",
     )
     values = {name: float(globals()[name]) for name in names}
     values["PRESSER_BLOCK_COS"] = math.cos(math.radians(PRESSER_BLOCK_ANGLE_DEG))
@@ -640,6 +691,128 @@ PRESSER_BLOCK_ANGLE_DEG = 30.0  # either side of the lane
 # and 89% of those passes were kept. So he costs what was measured, ~0.10:
 # passing under pressure IS a little harder, but he is not in every lane.
 PRESSER_SIDE_RISK       = 0.10
+# ── The passer reads the defenders (FB_LANE_READ, interception.LANE_READ) ────
+# The user, 2026-11-11: the lane was pessimistic (chosen ground passes: 81-84%
+# predicted to survive the flight, 92-96% did), and it is the PASSER's view to
+# correct, not the defenders' behaviour. The lane assumed every defender
+# sprints flat out to his best point on the lane the moment the ball is
+# struck, a 50/50 when he arrives level with it. In the game he follows his
+# zonal / marking rules, and only the man best placed for the ball, or one who
+# beats the receiver to it, goes for it (scratch/lane_diag.py: of defenders
+# rated >= 0.1, those holding their zone cut out 4% against 24% predicted,
+# markers 9% vs 22%, even those going for it 8% vs 20%). And the man pressing
+# the passer, capped at PRESSER_SIDE_RISK outside his cone, took 21%.
+# Fitted on whole passes, whether each got through (scratch/lane_log.py,
+# lane_cv.py: 2305 ground passes, 28 games, 16 of them already played with
+# this reading; leave-one-game-out log-loss 0.234 flat presser -> 0.229
+# split). For the passes he plays (ground, not crosses or clearances) the
+# passer reads a defender's race as
+#   sigmoid((t_ball - t_opp - READ_SHIFT_TICKS) / READ_WIDTH_TICKS)
+# -- he has to be READ_SHIFT_TICKS early to make it a 50/50 -- and the man at
+# his feet outside the cone (where PRESSER_SIDE_RISK capped him) by where he
+# stands: in front of the passer, on the pass's side (his point on the lane
+# is beyond the foot), READ_PRESSER_AHEAD_RISK (cut out 29% measured);
+# beside or behind, READ_PRESSER_SIDE_RISK (12%). The body rules
+# (BLOCKED_LANE_RISK) and the max over defenders are unchanged.
+READ_SHIFT_TICKS        = 7.2
+READ_WIDTH_TICKS        = 4.8
+READ_PRESSER_SIDE_RISK  = 0.12
+READ_PRESSER_AHEAD_RISK = 0.34
+# ...and the carrier reads his other options the same way (the user,
+# 2026-11-11: "goals dropping while passes get more accurate is suspicious";
+# with only passes read honestly, they beat dribbles that looked far riskier
+# than they were, and lofted shots and crosses that looked far better). Each a
+# shift of the log-odds of the one part it corrects, fitted on what happened
+# (scratch/option_log.py, option_fit.py; 80 games, leave-one-game-out):
+#   dribble kept (his side acts again before an opponent touches it):
+#     sigmoid(READ_DRIBBLE_A + READ_DRIBBLE_B x logit P); predicted 0.84,
+#     real 0.96; log-loss 0.213 -> 0.128
+#   keeper saves a ground shot (his risk in the lane): logit + READ_KEEPER_GROUND;
+#     on target, 0.40 predicted, 0.17 real; 0.434 -> 0.277
+#   keeper saves a lofted shot: logit + READ_KEEPER_LOFTED; 0.55 -> 0.70 real;
+#     0.665 -> 0.647
+#   a lofted cross: see READ_CROSS_* below
+# Blockers of shots and a shot's aim (on target, on the frame) were right and
+# are not touched; nor are crosses along the ground (too few to fit).
+READ_DRIBBLE_A          = 1.63
+READ_DRIBBLE_B          = 1.27
+READ_KEEPER_GROUND      = -1.61
+READ_KEEPER_LOFTED      = 0.84
+# A lofted cross (the user, 2026-11-11: "crosses vanishing completely is a
+# pity ... opportunities where a cross could be converted but they chose not
+# to cross"). Fitted on FORCED crosses (scratch/forced_cross.py: 64 games, at
+# the first moment a carrier on the flank had one on offer, half the visits
+# crossed, half decided as usual -- the cross's real worth in the situations
+# it is on offer, not only where it was chosen): forced, a shot within 3 s
+# 18% vs 6% and a goal within 5 s 10.6% vs 9.9% of his own choice; he had
+# rated those crosses P 0.04, the target got the first touch 19.5%.
+#   P = sigmoid(READ_CROSS_A + READ_CROSS_B x logit(the landing race)): the
+#     target's first touch, on its own -- the flight added nothing (weight
+#     0.04), and how cleanly he strikes it first time is in its V
+#     (_cross_strike), not in P. The race ties at 0.5 for 61% of crosses (all
+#     who can be there before it drops tie), read 0.25. Held-out log-loss
+#     0.442 against 0.461 for the old shifts and 0.538 unread.
+#   V x READ_CROSS_VALUE: once the target has it a goal follows within 5 s
+#     35% of the time (34 touches; 80% range of the scale 1.4-2.7); V had
+#     0.17 -- its finisher freedom sat at its floor for 149 of 174 crosses
+#     though they converted as well, the contest being the race's.
+READ_CROSS_A            = -1.12
+READ_CROSS_B            = 0.434
+READ_CROSS_VALUE        = 2.0
+# ── The value map (value_map.py, FB_VALUE_MAP) ───────────────────────────────
+# The user, 2026-11-11: every option the carrier weighs valued on one scale,
+# expected goals (scratch/vscale.py had found the old V was not on one).
+#   a pass or dribble that comes off: the map at its target (the side's
+#     expected goals in the next 15 s with the ball there) x its situational
+#     factors (penetration x goal-side; a dribble's also angle gain x clear
+#     path x room) ^ VALUE_GAMMA_*, no continuation discounts (the map is the
+#     continuation)
+#   a shot: 1 goal, P its chance, read (READ_SHOT_*)
+#   a cross: the map at its spot x how cleanly he can strike it
+#   a through ball: the better of that and the chance it makes, as a shot
+#   holding: the map where he stands x HOLD_VALUE_DISCOUNT
+#   and every pass, dribble or hold that fails costs (1 - P) x the map's
+#     value to the opponents of the ball where it is lost, x VALUE_LOSS_WEIGHT
+# Measured (scratch/vscale2.py, vscale2_fit.py: 64 games, 1505 forced passes
+# and dribbles that came off, real = the expected goals of the rest of that
+# possession): the situational factors do not predict it -- fitted exponents
+# were NEGATIVE (-0.41 passes, -0.69 dribbles), and none (0) was nearly as
+# good on held-out games (MSE 118.8 vs 116.8; 89.0 vs 83.9) while the old
+# full strength (1) was far worse (153; 150). So none.
+VALUE_GAMMA_PASS        = 0.0
+VALUE_GAMMA_DRIBBLE     = 0.0
+# ...and the moment after a move comes off is worth less than the map at its
+# target (the map averages every moment a side has the ball there, settled
+# ones included; a ball just received is often pressed). Real / map by kind:
+VALUE_KIND_SCALE = {
+    "pass_fwd": 0.32,    # a ground pass >= 5 m forward (n 146)
+    "pass_side": 0.56,   # square (n 152)
+    "pass_back": 0.78,   # <= -2 m back (n 392)
+    "pass_air": 0.56,    # lofted, not a cross (n 371)
+    "dribble": 0.39,     # (n 444)
+}
+# The ball LOST is worth the map to the opponents: a possession just won is
+# worth what the map says there (1141 won possessions, real / map 1.16).
+VALUE_LOSS_WEIGHT       = 1.0
+# The shooter's reading of his own chance, P(goal) = sigmoid(A + B logit P),
+# on 194 ground / 93 lofted shots of the current shot model (scratch/shot_fit.py;
+# held-out log-loss 0.482 -> 0.458 ground, 0.104 -> 0.087 lofted: a lofted
+# shot's P is with its frame; only 3 lofted goals, so that one is loose).
+# Long ground shots read at 0.09 scored 0 of 25; the best chances were right.
+READ_SHOT_GROUND_A      = -0.58
+READ_SHOT_GROUND_B      = 1.42
+READ_SHOT_AIR_A         = 1.78
+READ_SHOT_AIR_B         = 2.87
+# ── Intelligence: how accurately a player judges (decisions/judgement.py) ────
+# WP8 task 8.1. Decision D-20 (the user, 2026-11-12): today's engine plays at
+# the database default, 50; below it a player sees each option's P and V
+# through noise, growing linearly to INTEL_SIGMA_*_AT_0 at 0. At and above
+# 50 he judges as the engine does. Calibrated head to head (8.1).
+INTEL_REFERENCE         = 50.0
+INTEL_SIGMA_P_AT_0      = 2.0     # on P's log-odds
+INTEL_SIGMA_V_AT_0      = 1.0     # on log V
+INTEL_WINDOW_TICKS      = 15      # he misreads an option alike for 0.5 s
+INTEL_CELL_M            = 3.0     # ...and options whose targets are this close alike
 # Re-tuned after the ball physics was made realistic. These were set when shots
 # lost pace quickly; with a real 33 m/s shot that holds its speed, 0.37 s of
 # reaction plus a 3 m/s dive meant he needed 0.93 s to reach a corner -- beaten
@@ -658,6 +831,47 @@ SHOT_BLOCK_REACTION_TICKS = 12.0  # outfield players barely react to a struck ba
 RUNWAY_LATE_TOLERANCE = 8.0  # ticks the receiver may arrive after the ball and still get it
 RECEPTION_GRACE_TICKS = 6.0  # a receiver arriving slightly late still controls a slowing ball
 RECEPTION_TAU         = 6.0  # ticks; smoothness of the receiver-vs-opponent race
+# ── The new pass decision (GameState.pass_race, 2026-12-05, Workplan 10.30) ──
+# One race along the whole path of a pass to a team-mate (on_ball._pass_race): from PASS_RACE_FROM_TICK (in the
+# tick before it an opponent can only block it, physics.STRIKE_REACT_TICKS), every player's earliest reach of the
+# ball. P = (1 - PASS_RACE_BASE) x the product over every opponent who can reach it of
+# (1 - g x sigma((t_receiver - t_opponent - PASS_RACE_SHIFT) / PASS_RACE_TAU)) x the same for the line (which always
+# goes, g = 1). g = the passer's guess that a defender who can get there goes for it (mind: intercept_guess; the
+# engine's PASS_RACE_GUESS). Fitted to what happened to 4,433 passes of 32 engine matches played by the old decision
+# (2026-12-05; scratchpad pass_race_probe3.py, pass_race_fit3.py; the arena's game: inertia, grip, dice2, keyed
+# dice, the game's rules, no reaction, aerial and one pass off), with the receiver's touch at that pace
+# (_receivable_pace) multiplied in: log-loss 0.268 against the old final chance's 0.362. No defender able to get
+# there first: 0.93 predicted / 0.95 completed; one: 0.51 / 0.57; two or more: completion falls further (0.30 and
+# 0.21), so every defender counts, each with the same g (a separate g for the second and later fitted the same).
+# No head start (PASS_RACE_SHIFT 0): a defender who reaches the ball first is in the race.
+# (A first fit, from probes that imported the engine before arena.setup() and so played without inertia, gave
+# g 0.75, shift 5, base 0.10 and a first-defender-only rule; the decision built on it drove passes at 24 m/s into
+# defenders the planner -- with inertia -- thought could not turn. Void.)
+PASS_RACE_FROM_TICK = 2.0
+PASS_RACE_TAU       = 1.0    # ticks
+PASS_RACE_SHIFT     = 0.0    # ticks
+PASS_RACE_BASE      = 0.04
+PASS_RACE_GUESS     = 0.40
+# How the race ranks (2026-12-05, after the fitted race lost head to head 10-37 on its chance alone: well calibrated on
+# the old decision's passes, it scored every clear pass alike and picked worse ones). PASS_RACE_LATE: each defender
+# by his best lateness to the ball before the receiver has it, so a man who just misses still counts (as the old
+# lane's sigmoid did). PASS_RACE_BODY: the old lane's body-in-the-way and presser rules. PASS_RACE_RECEIVER_POINT:
+# the receiver takes it at the pass point unless an opponent can get to the path first (off_ball._timed_run,
+# _comes_to_ball). Judged head to head against the old decision, not by fit.
+# Head to head (scratchpad pass_race_h2h.py; one side new, one old, each seed played both ways; arena game, rules,
+# no reaction, aerial and one pass off): before these three, the chance alone lost 10-37 points in 16 matches and
+# the whole decision 9-33; with them the chance alone 20-23, the whole decision 22-22 (16) and 45-39 (32 matches;
+# xG 0.91 against 1.01). PASS_RACE_TAU 4 in place of 1: 17-26. Run timings 0.92 / 1.0 / 1.08 in place of
+# PASS_RACE_RUNWAY_MARGINS: 41-47 (32), passes into a run completed as often as the old (33.5 against 33.2).
+PASS_RACE_LATE           = True
+PASS_RACE_BODY           = True
+PASS_RACE_RECEIVER_POINT = True
+# Pace and spot searched together (candidates.build_candidates): a ball to a team-mate is offered at each of these
+# paces (m/tick; 10.5 .. 24 m/s) and at the comfortable strike, each with its own spot on his run; a ball into a run
+# arrives at each of these shares of the runner's own time to the spot (below 1: before him) -- in place of the
+# rule's three multiples and of the learned ball_ahead / ball_across.
+PASS_RACE_PACES          = (0.35, 0.45, 0.55, 0.65, 0.80)
+PASS_RACE_RUNWAY_MARGINS = (0.85, 0.95, 1.05, 1.15)
 # The reception race follows the ball along its real path, including past the
 # target, so PACE decides who collects it. It starts part-way down the path --
 # the flight before that is route_survival's -- and runs until the ball stops
@@ -774,9 +988,44 @@ CONTROL_MIN_P         = 0.25   # chance of a clean touch at the hard speed
 CONTROL_SKILL_SPAN    = 0.30   # easy speed x0.85 (dribbling 0) .. x1.15 (100)
 FIRST_TIME_MIN_Q      = 0.60   # first-time pass/shot P multiplier at the hard speed
 FIRST_TIME_ERROR_GAIN = 1.5    # execution error x(1 + this) at the hard speed
+# Where a first-time ball comes from (decisions.control.strike_weight, the
+# user's note 2026-11-05). The share of FIRST_TIME_ERROR_GAIN a ball gets by
+# the angle between where it comes from (relative to him) and where he
+# strikes it: STRIKE_HEAD_ON for a ball he plays back the way it came (a
+# cutback he meets facing it), rising as (1 - cos) / 2 to STRIKE_BEHIND for a
+# ball over his shoulder from behind -- STRIKE_BEHIND_AIR for one still in the
+# air. Across him (90 deg) halfway: 0.6 + (2.0 - 0.6) / 2 = 1.3.
+STRIKE_HEAD_ON        = 0.6
+STRIKE_BEHIND         = 2.0
+STRIKE_BEHIND_AIR     = 3.0
+# A ground shot struck first time takes STRIKE_REBOUND of the incoming
+# ball's pace against its line on top of SHOT_SPEED (and loses as much of a
+# ball already going its way): the foot-ball collision, (eM - m) / (M + m)
+# with an effective foot mass M ~ 1.5 kg, ball m 0.43 kg, e ~ 0.5. Kept
+# within STRIKE_SPEED_RANGE of SHOT_SPEED.
+STRIKE_REBOUND        = 0.2
+STRIKE_SPEED_RANGE    = (0.8, 1.25)
 MISCONTROL_RESTITUTION = 0.35  # share of the incoming pace a bad touch keeps
 MISCONTROL_SPREAD      = 1.0   # rad either side of the incoming line
 MISCONTROL_LOCKOUT     = 8     # ticks before the same player can touch it again
+# The first touch as a choice (FB_FIRST_TOUCH; the user, 2026-11-15: "He can
+# use his first touch for control or direct pass to an optimal recipient").
+# A fast ball could only be played first time or stopped dead where he
+# stood. Now he can also take it on with one touch in a direction he chooses
+# (a carry touch, decisions.control.touch_probability). It comes off with
+# trap_probability ** weight: FIRST_TOUCH_ALONG for a touch the way the ball
+# is already travelling past him (he lets it run and guides it -- easier than
+# stopping it), rising as (1 - cos) / 2 to FIRST_TOUCH_TURNED for one back
+# against its line. Failed, it squirms loose like a failed trap.
+FIRST_TOUCH_ALONG      = 0.5
+FIRST_TOUCH_TURNED     = 1.2
+# Judgement at the first touch, each a mind gene (decisions/mind.py) and 1.0
+# for the engine's own mind: how much the time his momentum costs him counts
+# against a touch (the exponent's weight), and how readily a fast ball is
+# played first time or taken on with one touch (their C).
+TOUCH_LATE_WEIGHT      = 1.0
+FIRST_TIME_BIAS        = 1.0
+FIRST_TOUCH_BIAS       = 1.0
 # The judged pace offered for every to-feet pass besides the lane rule's: the
 # firmest ball that still arrives at this share of the receiver's easy speed.
 # The lane rule only asked how fast the ball must go to survive, never how fast
@@ -814,6 +1063,20 @@ LOFT_SPEED_MAX         = 1.00   # 30 m/s
 # A lofted ball into a runner's path is timed to his run, which fixes its
 # angle; flatter than this it clears nobody, steeper it is not a pass.
 LOFT_RUNWAY_MIN_DEG    = 15.0
+# The clipped through ball (candidates._clipped_runway, FB_CLIP_RUNWAY; the
+# user's Runway note 2026-11-05): a low ball over the line, peaking between
+# CLIP_PEAK_MIN_M (just over a defender's HEADER_HEIGHT) and CLIP_PEAK_MAX_M,
+# landing short of the runner so its bounce carries it on to him at least
+# CLIP_ROLL_TICKS after it lands, and no shorter than CLIP_LAND_MIN_SHARE of
+# the way. A 3 m clip flies ~1.5 s: slow enough to bring down.
+CLIP_PEAK_MIN_M        = 2.7
+CLIP_PEAK_MAX_M        = 3.6
+CLIP_ROLL_TICKS        = 4
+CLIP_LAND_MIN_SHARE    = 0.6
+# ...and no faster than CLIP_PACE_MAX (18 m/s) along the ground: low AND long
+# is fast (40 m under 3.6 m is 25 m/s), and a longer ball over the top goes
+# higher (_lofted_runway). So a clip covers about 15-30 m.
+CLIP_PACE_MAX          = 0.60   # m/tick
 LOFT_RUNWAY_MAX_DEG    = 55.0
 # A lofted ball is harder to hit accurately than one along the ground: its
 # angular error is this multiple of a ground pass's, and its length is off by
@@ -900,6 +1163,80 @@ CROSS_FINISH_FACTOR    = 0.5
 # to finish; one a defender reaches with the ball gets a contested touch.
 CROSS_FREE_TAU         = 8.0
 CROSS_FREE_FLOOR       = 0.25
+# ── Through balls as mind values (2026-11-28; decisions/mind.py, group "through balls") ──
+# The user: "rework the mind settings so minds can better micro-manage through balls".
+# What the passer judges, estimates or chooses about a through ball, each with the
+# engine's own value here, so a mind with every gene at 1.0 plays as before.
+THROUGH_WORTH          = 1.0    # x the worth of a through ball against any other pass
+THROUGH_READ_SHIFT     = 0.0    # shift of the logit of his chance that it reaches the runner
+THROUGH_READ_SPAN      = 1.5    # logit units per doubling of the gene
+THROUGH_BEYOND_SPAN    = 3.0    # m per doubling of the gene (THROUGH_BEYOND_M)
+THROUGH_LANE_FRACTION  = RECEPTION_FROM_FRACTION   # the share of its flight he checks for defenders
+THROUGH_FREE_TAU       = CROSS_FREE_TAU     # ticks of head start that make the runner free
+THROUGH_FREE_FLOOR     = CROSS_FREE_FLOOR   # what the chance is still worth with a defender level
+THROUGH_LOFT_TASTE     = 1.0    # x the worth of one dropped over the top
+THROUGH_CLIP_TASTE     = 1.0    # x the worth of a clipped one
+THROUGH_REACT_TICKS    = 0.0    # ticks later than the runner he expects the defenders to set off
+THROUGH_REACT_SPAN     = 6.0    # ticks per doubling of the gene
+# How much later than the ball the passer expects a defender to react to an ordinary pass (mind: pass_react;
+# 2026-12-02 evening, with reaction time, Workplan 1.15): his chance of the pass shifted by that many ticks of the
+# race margin (/ RISK_TAU), 0 = the engine's.
+PASS_REACT_TICKS       = 0.0
+PASS_REACT_SPAN        = 6.0    # ticks per doubling of the gene
+# On the shoulder of the last defender (2026-11-29, the user: "focus a bit more on the off-ball decision parameters
+# such as those related to the forward runs. The run dynamics can particularly be engineered").  Measured in the
+# engine: with the ball in their half an attacker is within 3 m of the offside line 12% of the time, and a ball to
+# a runner 1 to 4 m short of that line is followed by a goal 6 to 10 times as often as one to a runner 10 m short.
+# With his side on the ball a forward's station moves SHOULDER_SHARE of the way up to SHOULDER_GAP_M short of the
+# offside line.  0 = the engine as it was.
+SHOULDER_SHARE         = 0.0
+SHOULDER_SPAN          = 1.0 / 3.0   # share per doubling of the gene (x8 = all the way)
+SHOULDER_GAP_M         = 1.5
+# The run in behind (2026-11-29).  Measured in the engine: 7% of runs go to the offside line, a runner waiting on
+# his spot is offered no ball into space at all (a runway ball needs a moving runner or a route of 2 m), and of
+# 113 through balls in 32 matches one went to a player on a called run.  A spot on the line was judged as the
+# spot itself: a crowded place next to a defender, worth little.  What the run is for is the space BEHIND.
+#   worth of a run to the line = max(as before, JOIN_BEHIND_CREDIT x lane x position value x space x P(first)),
+#   all four taken JOIN_BEHIND_DEPTH_M beyond the line in his channel (the keeper counts in the race).
+# A run chosen for that space carries the point (AttackCall.behind): the carrier's balls into his run are aimed
+# at it, also while he stands on the line, and he waits JOIN_HOLD_OFF m short of the line until a team-mate has
+# the ball at his feet, so that he meets the line on the move.  Credit 0 = the engine as it was.
+JOIN_BEHIND_CREDIT     = 0.0
+JOIN_BEHIND_SPAN       = 0.5    # credit per doubling of the gene (x4 = the space behind counts in full)
+JOIN_BEHIND_DEPTH_M    = 12.0   # m beyond the line where that space is judged
+JOIN_BEHIND_MIN_M      = 4.0    # with less room than this behind the line there is no such run
+JOIN_HOLD_OFF          = 0.0    # m short of the line he waits until a team-mate has the ball
+JOIN_HOLD_SPAN         = 3.0    # m per doubling of the gene
+# Crossing ground and the lofted through ball (2026-11-29, the user: "It does not always have to be a spot facing
+# the goal. It can be any region near the opponent goal line, including spots where one can make a good cross.
+# Also through balls can be lofted as well.").  Measured in the engine: of 113 through balls in 32 matches 84
+# land within 9 m of the middle and 2 on crossing ground, 3 are lofted; a ball into a run that lands on crossing
+# ground is followed by a goal within 8 s 0.12 times against 0.026 for any ball into a run; a forced lofted
+# through ball is cut out on its way 19% of the time against 56% on the ground and reaches the runner 44%
+# against 23%, while the passer gives both a chance of 0.14.
+# CROSSING GROUND = the flank (CROSS_WIDE from the middle) within CROSS_GROUND_DEPTH_M of their goal line ("any
+# region near the opponent goal line"); not CROSS_FROM, which a mind may set anywhere in their half.  There:
+#   a ball into a run is worth at least THROUGH_CROSS_WORTH x the value of the ball CROSS_SETUP_SPOT_M in front
+#     of goal x how free the runner is on it (CROSS_FREE_TAU, CROSS_FREE_FLOOR);
+#   a run's spot, and the space behind the line there, is worth at least JOIN_CROSS_CREDIT x that value.
+THROUGH_CROSS_WORTH     = 0.0
+THROUGH_CROSS_SPAN      = 0.25   # per doubling of the gene
+JOIN_CROSS_CREDIT       = 0.0
+JOIN_CROSS_SPAN         = 0.25
+CROSS_SETUP_SPOT_M      = 11.0   # m in front of their goal: where the cross is headed for
+CROSS_GROUND_DEPTH_M    = PENALTY_AREA_DEPTH   # 16.5 m: level with their penalty area
+THROUGH_LOFT_READ_SHIFT = 0.0    # shift of the logit of his chance that a lofted through ball reaches the runner
+RUNWAY_LOFT_DEEPER      = 0.0    # lofted balls into a run also at 1 + half this and 1 + this times the longest lead
+RUNWAY_LOFT_DEEPER_SPAN = 0.5
+# What a through ball is for (2026-11-29, the user: "the aim of the through ball is not just catch the ball and
+# shoot immediately. The recipient of the pass is anyways in advantage because he is behind the defenders now. Even
+# if he does not have a good angle, he still has a good position to give a killer pass or cross or whatever ...
+# through ball is just an efficient mechanism to get behind one or multiple opponent players in a single move.")
+# Until now a ball beyond every defender was worth the shot it sets up or the bare position, and LOST the credit
+# for the defenders it beats that every other pass has (penetration_value).  THROUGH_BEHIND_SHARE of its worth as
+# such a pass is now its floor: 0 = the engine as it was, 1 = being behind them counts as for any pass.
+THROUGH_BEHIND_SHARE    = 0.0
+THROUGH_BEHIND_SPAN     = 0.5
 # ── Clearing headers ─────────────────────────────────────────────────────────
 # A defender heading the ball in his own half may also put it out: into touch
 # a little upfield, or behind his own goal line for a corner when close to it.
@@ -911,6 +1248,13 @@ CROSS_FREE_FLOOR       = 0.25
 CLEAR_DANGER           = 0.30
 CLEAR_RESTART_SHARE    = 0.25
 CLEAR_CORNER_RANGE     = 25.0   # m from own goal line within which he may concede a corner
+# Heading it away (FB_HEAD_AWAY): the defender's own clearance, straight the
+# way he faces -- always inside his kick cone, where the two clearances above
+# often are not (a centre-back facing the cross has touch and his goal line
+# behind his shoulders). It lands loose this far away, and they win it there
+# this share of the time.
+HEAD_AWAY_M            = 25.0   # m
+HEAD_AWAY_LOSS_SHARE   = 0.5
 # ── Possession: the turnover cost ─────────────────────────────────────────────
 # Above possession 1.0 a pass or dribble pays
 #   (1 - P) x (possession - 1) x (BASE + THREAT x threat(where it is lost))
@@ -1218,6 +1562,196 @@ JOIN_WAIT_TICKS = 60
 JOIN_COOLDOWN_TICKS = 45
 JOIN_CLOSE_TICKS = 60
 JOIN_CLOSE_MIN_M = 0.5
+# Runner calls (decisions/runs.py, FB_RUNNER_CALLS): the runners judge their
+# own runs with the score above and call for the ball.
+#   arrow = 1 + RUN_ARROW_WEIGHT x exp(-d^2 / 2 RUN_ARROW_SIGMA^2), d = metres
+#           from the spot to his arrow (Team page); 4x on the arrow itself.
+#   claim = RUN_CLAIM_FACTOR within RUN_CLAIM_RADIUS m of a teammate's run.
+# The carrier: a pass to a calling runner x CALL_PASS_BONUS; runway balls aimed
+# along his route once he is CALL_ROUTE_MIN_M or more from his spot.
+RUN_ARROW_WEIGHT = 3.0
+RUN_ARROW_SIGMA = 7.0
+RUN_CLAIM_RADIUS = 8.0
+RUN_CLAIM_FACTOR = 0.25
+CALL_PASS_BONUS = 1.15
+CALL_ROUTE_MIN_M = 2.0
 ATTACK_RUN_BASE      = 0.40   # how strongly a neutral setting pushes players on
 WAIT_STRIDE_TICKS  = 5    # sample the ball trajectory every N ticks, not every one
 WAIT_HORIZON_TICKS = 45   # ticks past the earliest touch worth considering
+
+
+# ── Minds: richer crossing and the shape of runs (the user, 2026-11-15) ─────
+# "The cross seems too fixed. We need to add parameters there. It should be
+# richer. The shape of runs is also a feature that can affect the outcome a
+# lot. It should also be parameterised and optimised." Every value below is the
+# engine's own; a mind moves it (decisions/mind.py, groups "crossing" and
+# "runs"). With the engine's mind nothing here changes play.
+CROSS_FROM_SPAN        = 15.0   # m a mind can move CROSS_FROM either way
+CROSS_BYLINE_PULL      = 0.0    # extra worth of a cross, per share of the way from CROSS_FROM to the goal line
+CROSS_BYLINE_SPAN      = 0.5
+CROSS_LOW_WORTH        = 1.0    # worth of a cross along the ground against a whipped one
+CROSS_FLOAT_WORTH      = 1.0    # worth of a floated cross (CROSS_FLOAT_DEG and above) against a whipped one
+CROSS_LOFTS            = 2      # lofts he weighs from CROSS_WHIP_DEG to CROSS_FLOAT_DEG (2: just those two)
+BOX_NEAR_POST          = 1.0    # belief in a box spot against the penalty spot: its place in the order the
+BOX_FAR_POST           = 1.0    # spots are filled in, and the worth of a cross to it
+BOX_CUT_BACK           = 1.0
+BOX_ROLE_RADIUS        = 4.0    # m: a cross that lands this near a spot is a cross to that spot
+BOX_DEPTH_SCALE        = 1.0    # the spots' distance from the goal line, as a multiple
+BOX_DEPTH_MAX          = 24.0   # m from the goal line at most
+BOX_SPREAD_SCALE       = 1.0    # the spots' distance across from the middle of the goal, as a multiple
+BOX_NUMBERS            = 4      # box spots that are filled; a fifth is the edge of the box
+BOX_EDGE_SLOT          = ("edge of the box", 85.0, -8.0)
+BOX_HOLD_OFF           = 0.0    # m short of his spot an attacker waits until the cross is on
+BOX_HOLD_SPAN          = 6.0
+JOIN_LENGTH_SCALE      = 1.0    # JOIN_RUN_LENGTHS as a multiple
+JOIN_DIAGONAL          = 1.0    # worth of a run 60 degrees off straight against a straight one
+JOIN_INSIDE            = 1.0    # worth of a 60-degree run toward the middle (its inverse: toward the touchline)
+JOIN_BEHIND            = 1.0    # worth of the run to the offside line
+JOIN_SPACE_EXP         = 1.0    # how much free space counts in a run's worth (an exponent)
+JOIN_LANE_EXP          = 1.0    # how much the lane from the ball counts in a run's worth (an exponent)
+JOIN_BEND              = 0.0    # a bent run: its middle point moved sideways by this share of its length
+JOIN_BEND_SPAN         = 0.35   #   (above 0 out toward the touchline first, below 0 inside first)
+JOIN_BEND_MIN_M        = 8.0    # shorter runs stay straight
+JOIN_VIA_ARRIVE_M      = 2.5    # within this of the middle point he turns for his spot
+CROSS_SHOT_TICKS       = 90     # a shot this soon after a cross was struck follows the cross
+
+# ── The ball he cannot see (control.blind_share, FB_STRIKE_BLIND) ───────────
+# The user, 2026-11-16: "speed is sure important. But angle should be important,
+# too. A player cannot see his back so should not so easily coordinate a shot.
+# ... it should be a bit easier with ground balls. But aerial balls are more
+# difficult especially coming from behind." STRIKE_BEHIND(_AIR) above scale the
+# ball's PACE, so a slow, high cross from behind cost nothing (measured: 18
+# such first-time shots, 6 goals, as good as from the side). This part does not
+# depend on pace. A ball from in front of his strike or from the side costs
+# nothing; from there it rises with the angle (as -cos) to its full size for a
+# ball from straight behind:
+#   his chance of playing it first time  x (1 - STRIKE_BLIND_*)
+#   his aim error                        x (... + STRIKE_BLIND_ERROR x STRIKE_BLIND_*)
+STRIKE_BLIND_AIR       = 0.6
+STRIKE_BLIND_GROUND    = 0.25
+STRIKE_BLIND_ERROR     = 3.0
+# What the players THINK of such a strike (mind values, decisions/mind.py); the
+# aim error above is what really happens and is nobody's to choose.
+#   the finisher, of his own first-time pass or shot: the share of his chance he
+#   takes off for a ball from straight behind, and how much the ball's pace
+#   costs in his eyes (a multiple of the engine's 1 - FIRST_TIME_MIN_Q);
+#   the crosser, of the finish his cross sets up: the same two, as multiples.
+JUDGE_BLIND_AIR        = STRIKE_BLIND_AIR
+JUDGE_BLIND_GROUND     = STRIKE_BLIND_GROUND
+JUDGE_PACE_DOUBT       = 1.0
+CROSS_JUDGE_BLIND      = 1.0
+CROSS_JUDGE_PACE       = 1.0
+
+# ── The physics of the first touch (workplan 8.11; the user, 2026-11-17) ──────
+# decisions/control.py, switch FB_TOUCH_PHYSICS (off: the dice of before).
+# "Two things need to be separated: first touch for control vs first touch for
+# redirect a pass." Pace is the ball's velocity minus his own, as before.
+#
+# CONTROL (taming): no success or failure. He gives the ball the direction he
+# chooses, off by a small random angle (TOUCH_AIM_ERROR) whatever the pace;
+# what he cannot cushion JUMPS on in that direction: jump speed = e x pace,
+# e = 0 up to his easy speed, rising to TOUCH_JUMP_HARD at CONTROL_HARD_SPEED
+# (x 1 / AERIAL_CONTROL_FACTOR for a ball off the chest or thigh). A ball
+# rolls 1 / (2 x BALL_FRICTION_COEFF) x v^2 = 100 v^2 metres, so 0.16 sends a
+# 30 m/s ball tamed standing about 2.5 m away (the user's target: 2 to 3 m);
+# 22 m/s sits, 25 m/s runs ~0.75 m, 27 m/s ~1.3 m. The only other randomness
+# is TOUCH_JUMP_NOISE on the jump ("can be very small like 5%").
+TOUCH_JUMP_HARD        = 0.16
+TOUCH_JUMP_NOISE       = 0.05   # relative sd of the jump
+TOUCH_AIM_ERROR        = 0.05   # rad sd of a taming touch's direction (~3 deg), at any pace
+# REDIRECT (a first-time pass, shot or header): outgoing = the kick + a carried
+# share of the incoming ball. Along the kick's line (the foot-ball collision of
+# STRIKE_REBOUND): a ball coming at the foot leaves at least STRIKE_REBOUND of
+# that pace (a passive foot), one already going the kick's way at least its
+# own pace (the foot must catch it) -- "pass 2 will not get soft". Across the
+# line REDIRECT_CARRY of the incoming pace stays in the ball and pulls it
+# toward the line it came in on: 25 m/s turned through 90 deg pulls a 20 m/s
+# pass ~10 deg. He aims off by his own estimate of the pull (mind: aim_off).
+REDIRECT_CARRY         = 0.15
+# What the players THINK (mind values, 1.0 = the true physics): how far a ball
+# jumps off his (or the receiver's) touch, and how much he aims off for the pull.
+JUDGE_TOUCH_JUMP       = 1.0
+JUDGE_AIM_OFF          = 1.0
+# Headers, volleys and the keeper's high ball (GameState.aerial, arena FB_AERIAL; the user, 2026-12-03: "Headings are
+# possible but cannot be given high momentum because the bounce is little when the ball is coming at low speed. The
+# real power of a cross is when the cross itself is already fast and even a soft header that just changes the ball
+# direction is enough to produce a fast shot"; "a volley is only possible when the ball is around waist high or
+# lower"). Physics, nobody's to choose or learn:
+#   a header has no swing: off his head it leaves at HEAD_DRIVE (what neck and trunk give it, ~9 m/s) plus
+#   HEAD_REBOUND of the pace coming at his head along the header's line -- the head-and-trunk collision,
+#   (eM - m) / (M + m) with M ~ 6 kg braced, m 0.43 kg, e ~ 0.5 -- or, for a ball already going that way, the ball's
+#   own pace (a glance keeps it); and his head moves with him, so his run along the line is added (at least
+#   HEAD_MIN_PACE). A whipped 22 m/s cross met across him by a man running at goal at 6 m/s: 9 + 0.4 x 6 + 6 =
+#   17 m/s; a floated one met standing: ~9 m/s. Measured headers are about 10-20 m/s. He may head it softer, down to the bounce alone (HEAD_REBOUND, not the foot's STRIKE_REBOUND).
+#   A first-time strike with the foot only up to VOLLEY_HEIGHT (the waist); a ball between it and CONTROL_HEIGHT can
+#   only be brought down (chest or thigh), above it only headed.
+#   A keeper comes for a ball in the air above CONTROL_HEIGHT in his area whenever he gets there no later than an
+#   attacker: his hands reach higher than a head (GK_REACH_HEIGHT) and win the contest (physics.py checks him first).
+HEAD_DRIVE             = 0.30   # m/tick (9 m/s)
+HEAD_REBOUND           = 0.40
+HEAD_MIN_PACE          = 0.05   # m/tick (1.5 m/s): a header backward while running forward
+# Crosses to the head (GameState.aerial; the user, 2026-12-03: "A fast and well placed cross however would be
+# difficult for him to catch"): besides the lofted crosses that land on the spot, each loft is also offered aimed to
+# be CROSS_HEAD_HEIGHT high, coming down, at the spot (ball_flight.chip_launch, the launch solver the kick model of
+# task 1.17 will build on), so the man there meets it with his head where it was aimed. The whipped one is fast and
+# flat, the floated one slow and high.
+CROSS_HEAD_HEIGHT      = 2.0    # m
+VOLLEY_HEIGHT          = 1.00   # m
+# The graded touch (GameState.aerial; the user, 2026-12-04: "We put hard limits but it doesn't quite work like that.
+# Taming is also a bit graded. Very fast balls are not controlled at all. Speeds around the limit can be steered but
+# still fall beyond the ownership limit. So after steering it the defender still needs to race with others to own it").
+# One touch, no hard limit: the share of the pace (relative to him) he cannot cushion is 0 up to his easy speed and
+# rises as f^2, f = (pace - easy) / (TOUCH_NO_CONTROL_SPEED - easy), to all of it at TOUCH_NO_CONTROL_SPEED; his aim
+# error rises from TOUCH_AIM_ERROR linearly in f to TOUCH_AIM_ERROR_MAX (a block's); off the chest or thigh both
+# grow by 1 / AERIAL_CONTROL_FACTOR. A ball he turns back the way it came keeps no more than a block does
+# (BLOCK_RESTITUTION, straight back; linear in the cosine down from 90 degrees). Out of his reach it is loose: both
+# sides race for it. A first-time strike off it is never more precise than the touch: at least the touch's aim error
+# x min(1, 1 - cos) of the turn. For a player at 60: 20 m/s stays his, 22 m/s runs 0.7 m, 25 m/s 4 m, 30 m/s 31 m,
+# 35 m/s is not controlled at all (agreed with the user, 2026-12-04).
+TOUCH_NO_CONTROL_SPEED = 35.0 / 30.0   # m/tick (35 m/s)
+TOUCH_AIM_ERROR_MAX    = 0.50   # rad sd at TOUCH_NO_CONTROL_SPEED (dice2.BLOCK_AIM_SD_MAX)
+
+# Defending as weighted options (decisions/def_pool.py, workplan 8.12): what
+# each kind of option is worth to a defender (V), and two estimates (E). Mind
+# values, neutral 1.0; the scale of each is in def_pool.py.
+DEF_PRESS_WORTH        = 1.0     # closing the carrier
+DEF_CHOKE_WORTH        = 1.0     # a stance on the carrier's open exit beside a presser
+DEF_CUT_WORTH          = 1.0     # standing in the lane to an outlet
+DEF_MARK_WORTH         = 1.0     # holding a dangerous man
+DEF_HOLD_WORTH         = 1.0     # keeping his station
+DEF_RECOVER_WORTH      = 1.0     # getting goal-side when beaten
+DEF_COVER_WORTH        = 1.0     # the cost of the danger he leaves free
+DEF_REACH_DOUBT        = 1.0     # how much he doubts arriving in time (x his time)
+DEF_OUTLET_READ        = 1.0     # how much he reads only the carrier's likeliest option
+DEF_RULE_TRUST         = 1.0     # how much he follows the team's defending rules (a standing instruction)
+
+# The back caller's narrow call (decisions/shape_call.py, 2026-11-16): at a
+# danger level (off_ball._danger_level) he calls the shape tighter toward the
+# middle of our goal; across only. Mind values: narrow_call (the level), funnel
+# (how tight).
+NARROW_CALL_LEVEL      = 0.5     # danger at which he calls it (the old funnel was half on here)
+NARROW_RELEASE         = 0.7     # kept until the danger falls below this share of that level
+NARROW_SHARE           = 0.35    # called: share by which distances across from the middle shrink
+
+# The price of conceding a corner (on_ball._clearing_headers, 2026-11-16).
+# Measured: after a corner conceded in our own third a shot followed within
+# 10 s 29% of the time (8.6% in open play), so a corner costs about a third of
+# losing the ball at the usual header spot 8 m out (threat 0.84):
+# CLEAR_DANGER x CORNER_DANGER. RESTART_FEAR (mind value restart_fear) scales
+# every restart he gives away: corners and throw-ins.
+CORNER_DANGER          = 0.28
+RESTART_FEAR           = 1.0
+
+# The clearance with the feet (on_ball._pressed_clearance, 2026-11-16): near
+# his own goal and pressed, the carrier may clear: out of play, or high into
+# the space ahead. Mind values loss_fear, clear_worth, second_ball_read.
+CLEAR_FEET_RANGE       = 35.0    # m from his own goal line
+CLEAR_PRESSED_TICKS    = 20.0    # an opponent can reach him this soon
+LONG_CLEAR_ANGLES      = (-40.0, -20.0, 0.0, 20.0, 40.0)   # degrees off straight upfield
+LONG_CLEAR_DISTS       = (35.0, 50.0)                      # m
+LONG_CLEAR_LOFT_DEG    = 40.0
+LONG_CLEAR_LOSS_SHARE  = 0.5     # their loose ball where it lands, against their ball at his feet
+SECOND_BALL_TAU        = 8.0     # ticks: softness of the race to where it lands
+LOSS_FEAR              = 1.0
+CLEAR_WORTH            = 1.0
+SECOND_BALL_READ       = 1.0

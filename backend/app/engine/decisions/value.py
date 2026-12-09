@@ -18,6 +18,7 @@ import math
 
 import numpy as np
 
+from . import mind as _mind
 from ..constants import (
     CLEAR_PATH_BLOCKER_LIMIT,
     CLEAR_PATH_BONUS,
@@ -158,7 +159,7 @@ def penetration_value(
     defence scored the same as a sideways ball to the same square metre.
     """
     beaten = defenders_beaten(origin, destination, opponents, attacking_goal_x)
-    return float(min(PENETRATION_MAX, 1.0 + PENETRATION_WEIGHT * beaten))
+    return float(min(PENETRATION_MAX, 1.0 + _mind.cur.PENETRATION_WEIGHT * beaten))
 
 
 def opponents_goalside(
@@ -206,7 +207,7 @@ def goalside_value(
     added = after - before  # positive = we put defenders back in the way
     if added <= 0:
         return 1.0
-    return float(max(GOALSIDE_MIN, 1.0 - GOALSIDE_WEIGHT * added))
+    return float(max(GOALSIDE_MIN, 1.0 - _mind.cur.GOALSIDE_WEIGHT * added))
 
 
 def clear_path_bonus(
@@ -227,7 +228,7 @@ def clear_path_bonus(
     # not only on a completely empty pitch: carriers face 3+ opponents 88% of
     # the time, so an all-or-nothing bonus almost never fired.
     fade = 1.0 - blockers / CLEAR_PATH_BLOCKER_LIMIT
-    return float(1.0 + (CLEAR_PATH_BONUS - 1.0) * fade)
+    return float(1.0 + (_mind.cur.CLEAR_PATH_BONUS - 1.0) * fade)
 
 
 def _effective_blockers(

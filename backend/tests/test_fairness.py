@@ -60,8 +60,10 @@ def test_possession_ties_do_not_always_favour_home():
         state.ball.owner_id = None
         state.ball.pos = np.array([52.5, 34.0])
         state.ball.velocity = np.zeros(2)
-        home.pos = state.ball.pos.copy()
-        away.pos = state.ball.pos.copy()
+        # Either side of it, equally near: with bodies (FB_BODIES) two men
+        # cannot stand on one spot, and each would block the other's reach.
+        home.pos = state.ball.pos + np.array([-0.35, 0.0])
+        away.pos = state.ball.pos + np.array([0.35, 0.0])
         home.strength = away.strength = 70.0
         resolve_possession(state)
         owner = state.get_ball_owner()

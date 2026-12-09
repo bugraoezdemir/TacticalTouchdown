@@ -5,9 +5,16 @@ __pycache__/
 .pytest_cache/
 *.pyc
 backend/scratch/
+# Saved games and headless runs (v0.1.0: app/ladder SAVES)
+saves/
 # Rust build output
 target/
 backend/fb_core/dist_pyodide/
+backend/fb_engine/dist_pyodide/
 # Python packaging output
 build/
 *.egg-info/
+# The built ladder page (frontend: vite build --outDir dist_ladder; CI keeps it as an artifact)
+frontend/dist_ladder/
+# The browser build for testing (vite build --mode browser --outDir dist_browser; v0.1.0)
+frontend/dist_browser*/

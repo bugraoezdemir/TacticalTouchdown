@@ -1,0 +1,16 @@
+{
+ "a": -0.7053009999219888,
+ "b": 0.5677521702969874,
+ "shots": 3142,
+ "goals": 1079,
+ "source": "scratch/token_data_b + scratch/loop/round0 (400 matches), goal within 3 s of the shot",
+ "date": "2026-11-19",
+ "previous": {
+  "a": -0.6942156812125029,
+  "b": 0.5477961621095684,
+  "shots": 1529,
+  "goals": 520,
+  "source": "scratch/token_data_b, 200 matches, goal within 3 s of the shot",
+  "date": "2026-11-18"
+ }
+}

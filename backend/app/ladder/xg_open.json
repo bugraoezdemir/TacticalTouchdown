@@ -1,0 +1,21 @@
+{
+ "model": "M6 + share x distance-angle + focused",
+ "w": [
+  -4.9571524984377815,
+  -0.2102399324793966,
+  3.4657805489835094,
+  0.6407856564790125,
+  0.1357366594229762
+ ],
+ "shots": 1713,
+ "goals": 571,
+ "heldout_logloss": {
+  "M0 distance+angle": 0.5711117508647979,
+  "M1 + open share": 0.5467798689659434,
+  "M2 + open vs focused keeper": 0.561428196144476,
+  "M3 + both": 0.5466183950970976,
+  "M4 + both + keeper off line": 0.5491966564789045,
+  "M5 + share x distance-angle": 0.5465741145251539,
+  "M6 + share x distance-angle + focused": 0.5455010212911998
+ }
+}

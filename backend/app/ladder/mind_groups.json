@@ -1,0 +1,373 @@
+{
+ "source": "trackers/football/minds/terms.json of 2026-12-06 (the Minds tracker); copied by hand, update when the mind's terms change",
+ "tree": [
+  {
+   "id": "ball",
+   "parent": null,
+   "title": "Ball ownership",
+   "blurb": "Every decision a player makes, split by whether he has the ball."
+  },
+  {
+   "id": "on",
+   "parent": "ball",
+   "title": "On the ball",
+   "blurb": "He has the ball. Every option is valued as its chance of coming off (P) times what it is worth if it does (V), tilted by the context and by what losing the ball would cost."
+  },
+  {
+   "id": "on-pass",
+   "parent": "on",
+   "title": "Pass",
+   "blurb": "To a team-mate's feet, into his run, in the air or clipped; and long clearances."
+  },
+  {
+   "id": "on-cross",
+   "parent": "on",
+   "title": "Cross",
+   "blurb": "From the flank into the box: low, whipped or floated, to the near post, the far post or the cut-back."
+  },
+  {
+   "id": "on-carry",
+   "parent": "on",
+   "title": "Carry (dribble)",
+   "blurb": "Running with the ball: where the next touch goes and at what pace."
+  },
+  {
+   "id": "on-shot",
+   "parent": "on",
+   "title": "Shot",
+   "blurb": "Shooting: along the ground or lofted, past the blockers and the keeper."
+  },
+  {
+   "id": "on-hold",
+   "parent": "on",
+   "title": "Hold",
+   "blurb": "Keeping the ball under pressure while the runs develop."
+  },
+  {
+   "id": "on-touch",
+   "parent": "on",
+   "title": "First touch, volleys, headers",
+   "blurb": "The moment the ball reaches him: taming it, playing it first time, a volley or a header."
+  },
+  {
+   "id": "on-keeper",
+   "parent": "on",
+   "title": "Goalkeeper with the ball",
+   "blurb": "How the keeper distributes."
+  },
+  {
+   "id": "on-every",
+   "parent": "on",
+   "title": "Every option",
+   "blurb": "What every option shares: the value of a spot, his own reading of P and V, the manager's context, the cost of losing the ball, and what is still to build for all of them."
+  },
+  {
+   "id": "off",
+   "parent": "ball",
+   "title": "Off the ball",
+   "blurb": "He does not have the ball: runs, support and defending, for our ball and theirs."
+  },
+  {
+   "id": "off-attack",
+   "parent": "off",
+   "title": "Our ball: runs and support",
+   "blurb": "A team-mate has the ball."
+  },
+  {
+   "id": "off-runs",
+   "parent": "off-attack",
+   "title": "Attacking runs",
+   "blurb": "Which runs he makes, when, how long, and how many stay back."
+  },
+  {
+   "id": "off-support",
+   "parent": "off-attack",
+   "title": "Support and meeting the pass",
+   "blurb": "Offering himself to the carrier and getting to a pass played to him."
+  },
+  {
+   "id": "off-box",
+   "parent": "off-attack",
+   "title": "Filling the box",
+   "blurb": "Where the attackers go when a cross is on."
+  },
+  {
+   "id": "off-defend",
+   "parent": "off",
+   "title": "Their ball: defending",
+   "blurb": "An opponent has the ball."
+  },
+  {
+   "id": "off-press",
+   "parent": "off-defend",
+   "title": "Pressing",
+   "blurb": "Closing down the carrier and who goes."
+  },
+  {
+   "id": "off-mark",
+   "parent": "off-defend",
+   "title": "Marking and cutting lanes",
+   "blurb": "Holding a man, standing in the lane to an outlet."
+  },
+  {
+   "id": "off-shape",
+   "parent": "off-defend",
+   "title": "Shape and the line",
+   "blurb": "Zones, the narrow call, how deep the line drops, the team's rules."
+  },
+  {
+   "id": "off-recover",
+   "parent": "off-defend",
+   "title": "Defensive runs: recovering",
+   "blurb": "Getting goal-side when beaten, and loose balls."
+  },
+  {
+   "id": "off-gk",
+   "parent": "off-defend",
+   "title": "Goalkeeper's position",
+   "blurb": "Where the keeper stands and when he comes out."
+  }
+ ],
+ "gene_nodes": {
+  "on-every": [
+   "restart_fear",
+   "loss_fear"
+  ],
+  "on-pass": [
+   "pass_worth",
+   "giveaway_floor",
+   "penetration",
+   "goalside",
+   "runner_trust",
+   "pass_react",
+   "clear_worth",
+   "second_ball_read",
+   "through_worth",
+   "through_trust",
+   "through_line",
+   "through_lane",
+   "through_carry",
+   "through_headstart",
+   "through_caught",
+   "through_loft",
+   "through_clip",
+   "lead_length",
+   "lead_late",
+   "ball_ahead",
+   "ball_across",
+   "through_react",
+   "through_cross",
+   "loft_trust",
+   "loft_deeper",
+   "through_behind",
+   "intercept_guess"
+  ],
+  "on-cross": [
+   "cross_depth",
+   "byline_pull",
+   "low_cross",
+   "float_cross",
+   "cross_loft",
+   "loft_choice",
+   "finisher_freedom",
+   "crowd_cross",
+   "near_post",
+   "far_post",
+   "cut_back",
+   "cross_blind",
+   "cross_pace"
+  ],
+  "on-carry": [
+   "carry_worth",
+   "open_carry",
+   "challenger_fear",
+   "lane_opening",
+   "waiting",
+   "touch_time"
+  ],
+  "on-shot": [
+   "shot_readiness"
+  ],
+  "on-touch": [
+   "first_time",
+   "touch_take",
+   "blind_air",
+   "blind_ground",
+   "pace_doubt",
+   "touch_jump",
+   "aim_off"
+  ],
+  "on-keeper": [
+   "gk_safe_pass",
+   "gk_hold"
+  ],
+  "off-runs": [
+   "run_length",
+   "run_reach",
+   "diagonal_runs",
+   "inside_runs",
+   "run_behind",
+   "run_space",
+   "run_lane",
+   "run_spacing",
+   "run_persistence",
+   "run_bend",
+   "last_line",
+   "behind_space",
+   "behind_depth",
+   "run_hold",
+   "cross_ground",
+   "run_gain",
+   "run_risk",
+   "race_sureness",
+   "rest_defence"
+  ],
+  "off-support": [
+   "support_sprint",
+   "come_to_ball",
+   "body_open",
+   "arrive_early"
+  ],
+  "off-box": [
+   "box_from",
+   "box_depth",
+   "box_spread",
+   "box_numbers",
+   "late_arrival"
+  ],
+  "off-press": [
+   "danger_press",
+   "front_man",
+   "press_worth",
+   "choke_worth",
+   "stand_down",
+   "reach_doubt"
+  ],
+  "off-mark": [
+   "mark_standoff",
+   "mark_worth",
+   "cut_worth",
+   "outlet_read"
+  ],
+  "off-shape": [
+   "zone_size",
+   "funnel",
+   "narrow_call",
+   "line_drop",
+   "hold_worth",
+   "rule_trust",
+   "cover_worth"
+  ],
+  "off-recover": [
+   "recover_depth",
+   "recover_worth",
+   "let_run"
+  ],
+  "off-gk": [
+   "gk_advance",
+   "gk_sweep"
+  ]
+ },
+ "notes": {
+  "giveaway_floor": {
+   "term": "pass: giveaway floor",
+   "text": "below 25% a pass is marked down, to a tenth near 0: a dislike of giveaways"
+  },
+  "challenger_fear": {
+   "term": "carry: contest",
+   "text": "will they challenge?"
+  },
+  "pass_worth": {
+   "term": "pass: worth",
+   "text": "a pass is a step on the way, a shot is the end (engine 0.85)"
+  },
+  "penetration": {
+   "term": "pass: penetration",
+   "text": "what each one beaten is worth"
+  },
+  "goalside": {
+   "term": "pass: goal-side",
+   "text": "what each one costs"
+  },
+  "carry_worth": {
+   "term": "carry: worth",
+   "text": "a carry leaves the ball loose at his feet (engine 0.60)"
+  },
+  "lane_opening": {
+   "term": "carry: lanes, open, room, time",
+   "text": "how much each counts (room: fixed)"
+  },
+  "open_carry": {
+   "term": "carry: lanes, open, room, time",
+   "text": "how much each counts (room: fixed)"
+  },
+  "waiting": {
+   "term": "carry: lanes, open, room, time",
+   "text": "how much each counts (room: fixed)"
+  },
+  "touch_time": {
+   "term": "carry: lanes, open, room, time",
+   "text": "how much each counts (room: fixed)"
+  },
+  "finisher_freedom": {
+   "term": "any pass: his chance from there",
+   "text": "does he keep running; do the defenders recover?"
+  },
+  "crowd_cross": {
+   "term": "any pass: his chance from there",
+   "text": "does he keep running; do the defenders recover?"
+  },
+  "through_cross": {
+   "term": "pass: worth (one formula)",
+   "text": "pass_worth and penetration for every pass; the cross a ball into a run sets up"
+  },
+  "low_cross": {
+   "term": "cross: where to",
+   "text": "low, floated or whipped; from the byline or early; which spot"
+  },
+  "float_cross": {
+   "term": "cross: where to",
+   "text": "low, floated or whipped; from the byline or early; which spot"
+  },
+  "byline_pull": {
+   "term": "cross: where to",
+   "text": "low, floated or whipped; from the byline or early; which spot"
+  },
+  "cross_depth": {
+   "term": "cross: where to",
+   "text": "low, floated or whipped; from the byline or early; which spot"
+  },
+  "near_post": {
+   "term": "cross: where to",
+   "text": "low, floated or whipped; from the byline or early; which spot"
+  },
+  "far_post": {
+   "term": "cross: where to",
+   "text": "low, floated or whipped; from the byline or early; which spot"
+  },
+  "cut_back": {
+   "term": "cross: where to",
+   "text": "low, floated or whipped; from the byline or early; which spot"
+  },
+  "shot_readiness": {
+   "term": "shot: readiness",
+   "text": "a shot against everything else (engine 1.45)"
+  },
+  "runner_trust": {
+   "term": "runner calling",
+   "text": "the bonus for passing to him"
+  },
+  "first_time": {
+   "term": "first time, one touch",
+   "text": "playing a fast ball first time or taking it with one touch"
+  },
+  "touch_take": {
+   "term": "first time, one touch",
+   "text": "playing a fast ball first time or taking it with one touch"
+  },
+  "intercept_guess": {
+   "term": "pass: one race and two guesses (replaces lane and reception)",
+   "text": "interception guess: does a defender who could arrive before the receiver go for it (later: by what moving costs him, last man, a man left free); reception guess: does the receiver go for it (1 for a linked pass, such as a runner's call)"
+  }
+ }
+}

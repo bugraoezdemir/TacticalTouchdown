@@ -21,6 +21,12 @@ from app.engine.factory import build_test_state
 from app.engine.game_loop import tick
 from app.engine.physics import resolve_possession
 
+from app.engine.restart_runs import RESTART_RUNS
+
+# Goal kicks and throw-ins laid out by teleport after a fixed pause: the
+# FB_RESTART_RUNS=0 version. Taken on the run, see tests/test_restart_runs.py.
+teleport_only = pytest.mark.skipif(RESTART_RUNS, reason="FB_RESTART_RUNS=1: restarts on the run")
+
 
 def scatter(state):
     """Strew everyone across midfield, far from their stations."""
@@ -71,6 +77,7 @@ def force_corner(state):
     _out(state, state.home_team.team_id, [-1.0, 20.0])
 
 
+@teleport_only
 def test_the_ball_is_seen_out_before_the_restart_is_laid_out():
     """Moved to the spot on the tick it crossed the line, the ball was never
     seen to go out and the throw-in message came first."""
@@ -109,6 +116,7 @@ def test_kickoff_restations_both_teams():
     assert np.allclose(taker.pos, [52.5, 34.0])
 
 
+@teleport_only
 def test_goal_kick_restations_both_teams():
     """Restationing only the defending side left the attackers wherever the
     move had stranded them: cleared out of the box, but bunched on its edge in
@@ -157,8 +165,8 @@ def test_restationing_stops_players():
 
 @pytest.mark.parametrize("force,expected", [
     (force_goal, KICKOFF_PAUSE_TICKS - GOAL_PAUSE_TICKS),
-    (force_goal_kick, GOAL_KICK_PAUSE_TICKS),
-    (force_throw_in, THROW_IN_PAUSE_TICKS),
+    pytest.param(force_goal_kick, GOAL_KICK_PAUSE_TICKS, marks=teleport_only),
+    pytest.param(force_throw_in, THROW_IN_PAUSE_TICKS, marks=teleport_only),
     (force_corner, CORNER_PAUSE_TICKS),
 ])
 def test_each_restart_pauses(force, expected):
@@ -168,6 +176,7 @@ def test_each_restart_pauses(force, expected):
     assert state.restart_pause == expected
 
 
+@teleport_only
 def test_pause_counts_down_and_ends():
     state = build_test_state(seed=0)
     force_throw_in(state)

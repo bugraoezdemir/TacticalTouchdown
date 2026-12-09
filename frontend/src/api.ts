@@ -20,9 +20,16 @@ interface Reply {
   notice: string;
 }
 
-/** AI matches at once. A matchday has eight, and hardwareConcurrency counts
- *  hyperthreads, so half of it leaves real cores for the live match. */
-const SIM_WORKERS = Math.min(8, Math.max(1, Math.floor((navigator.hardwareConcurrency || 2) / 2)));
+/** Games at once, one Pyodide each (v0.1.0: a ladder matchday is about 200
+ *  games). Every core but one, which the live match keeps; at most 12, and
+ *  fewer where the browser says memory is short (each worker takes 150 to
+ *  270 MB; deviceMemory is in GB and only Chromium reports it). */
+const SIM_WORKERS = (() => {
+  const cores = navigator.hardwareConcurrency || 2;
+  const memory = (navigator as { deviceMemory?: number }).deviceMemory;
+  const byMemory = memory === undefined ? 12 : Math.max(1, Math.floor(memory * 1.5));
+  return Math.max(1, Math.min(cores - 1, 12, byMemory));
+})();
 
 let worker: Worker | null = null;
 let nextId = 0;
@@ -90,9 +97,9 @@ function startSimWorker(): Worker {
 
 export async function apiFetch(path: string, init?: RequestInit): Promise<Response> {
   if (!IN_BROWSER) return fetch(`${API}${path}`, init);
-  if (path === "/tournament/reset") stopSims();
+  if (path === "/tournament/reset" || path === "/tournament/new-game") stopSims();
   // Asked once there is something to keep: browsers may clear storage otherwise.
-  if (path === "/tournament/create") void navigator.storage?.persist?.();
+  if (path === "/tournament/create" || path === "/tournament/new-game") void navigator.storage?.persist?.();
   const url = new URL(path, "http://engine");
   const id = nextId++;
   const reply = await new Promise<Reply>((resolve) => {
@@ -116,3 +123,7 @@ export async function apiFetch(path: string, init?: RequestInit): Promise<Respon
 export const engineLoaded: Promise<unknown> = IN_BROWSER
   ? apiFetch("/tournament/state")
   : Promise.resolve();
+
+// For tests and the console in the browser build: the same requests the page makes, e.g.
+// await fbApi("/tournament/state").then((r) => r.json())
+if (IN_BROWSER) (globalThis as { fbApi?: typeof apiFetch }).fbApi = apiFetch;

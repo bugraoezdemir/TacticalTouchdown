@@ -1,5 +1,11 @@
 """
-Tournament: eight teams, double round-robin, tactics that persist.
+Tournament: 24 teams in four leagues, seasons that run on with promotion and
+relegation, tactics that persist.
+
+The user, 2026-11-05: four leagues of six, drawn at random; each league plays a
+double round-robin; at the end of a season the top three of a league go up and
+the bottom three go down; a relegated AI side varies 1..5 of its sliders again
+(few_varied_sliders' rule), so over seasons the tactics that win rise.
 
 The engine simulates one match at a time and knows nothing about seasons, so a
 tournament is a plain record of teams, fixtures and results plus the code to
@@ -32,16 +38,22 @@ CITY_NAMES: tuple[str, ...] = (
     "Aachen",
     "Augsburg",
     "Berlin",
+    "Bielefeld",
     "Bochum",
+    "Bonn",
     "Bremen",
     "Dortmund",
     "Dresden",
+    "Erfurt",
     "Essen",
     "Freiburg",
     "Hamburg",
     "Hannover",
+    "Karlsruhe",
+    "Kassel",
     "Kiel",
     "Leipzig",
+    "Lubeck",
     "Mainz",
     "Munster",
     "Nurnberg",
@@ -50,6 +62,26 @@ CITY_NAMES: tuple[str, ...] = (
 )
 
 TEAM_COUNT = len(CITY_NAMES)
+# The ladder (the user, 2026-11-14): six leagues of four, League 1 at the top.
+DIVISIONS = 6
+DIVISION_SIZE = TEAM_COUNT // DIVISIONS
+# Up and down per league at the end of a season (the user, 2026-11-14: "1
+# promotion and 1 relegation"); the two in the middle stay.
+PROMOTED = 1
+# The ladder's variations, by the league a side plays in NEXT season: League 4
+# is crossed with a side of Leagues 1-2 and nudged, League 5 varies 1..5
+# sliders, League 6 becomes a fresh side. A league winner, a runner-up and the
+# user's side are never changed (start_next_season).
+NUDGE_LOG2 = (0.10, 0.32)        # a nudge moves a slider by 2 ** +-U(...): 7 % .. 25 %
+CROSS_MAX = 3                    # sliders taken from the donor
+# Only the lowest league varies (the user, 2026-11-07): every AI side that will
+# play there next season -- the ones relegated into it and the ones staying --
+# varies 1..5 sliders. Above it, tactics are kept however a team does.
+
+# In-match reactions (manager.py: per-player rules) in league matches. Off so
+# that a side plays the sliders it was given (the user, 2026-11-05: "switch off
+# the reactivity"); FB_TOURNEY_REACTIVE=1 brings them back.
+REACTIVE = __import__("os").environ.get("FB_TOURNEY_REACTIVE", "0") == "1"
 
 # The sliders an AI team gets a random value for. `formation` is drawn
 # separately because it is a name, not a number.
@@ -59,7 +91,9 @@ _RANDOM_SLIDERS: tuple[str, ...] = (
     "dribble",
     "pressing",
     "roaming",
-    "offensiveness",
+    # Team Depth ("offensiveness") is no longer drawn: Defensive depth and
+    # Attacking depth (_LATER_SLIDERS) replaced it in the panel; a player's own
+    # Depth stays.
     "direct",
     "one_two",
     "attack_call",
@@ -73,7 +107,21 @@ _RANDOM_SLIDERS: tuple[str, ...] = (
 # extremist on half its sliders, which reads as noise rather than as a
 # tactical identity. This keeps most values near 1.0 with occasional strong
 # preferences, and the clamp catches the tail.
-_SLIDER_SIGMA = 0.28
+#
+# The normal is in log2 space: a slider is a multiplier, so 0.5 (halve it) is as
+# far from neutral as 2.0 (double it). A normal on the straight scale, as before
+# (sigma 0.28), put 3.7% of all values at the 0.5 clamp and 0.02% at 2.0 -- a
+# strong preference was nearly always a weak one. Sigma 0.5 in log2 keeps one
+# sigma at 0.71..1.41 (the old 0.72..1.28 on the low side) and puts ~2.3% at
+# each clamp. Still one normal per slider, so a seed's later draws (formation,
+# fixtures) are unchanged.
+_SLIDER_SIGMA_LOG2 = 0.5
+
+
+def _slider_draw(rng: np.random.Generator) -> float:
+    """A multiplier around 1.0, symmetric in log space, clamped like every slider."""
+    value = 2.0 ** float(rng.normal(0.0, _SLIDER_SIGMA_LOG2))
+    return min(TACTIC_BIAS_MAX, max(TACTIC_BIAS_MIN, value))
 
 
 # Every per-player override a Player carries. Kept as a tuple so the preset,
@@ -137,6 +185,14 @@ class TournamentTeam:
     name: str
     is_user: bool
     preset: TacticsPreset
+    division: int = 1
+    # The league it played each season in, oldest first, current one last.
+    division_history: list[int] = field(default_factory=list)
+    # Its mind: values off the engine's judgement constants (decisions/mind.py),
+    # {} = the engine's own mind. Frozen: nothing in the game changes it.
+    mind: dict = field(default_factory=dict)
+    mind_label: str = ""
+    mind_how: str = ""
 
     @property
     def tactics(self) -> TeamTactics:
@@ -149,6 +205,7 @@ class Fixture:
     home_id: int
     away_id: int
     played: bool = False
+    division: int = 1
     home_goals: int = 0
     away_goals: int = 0
     # The full counting stats for the match, kept for the whole season. A
@@ -186,10 +243,7 @@ def random_tactics(rng: np.random.Generator) -> TeamTactics:
     """A tactical identity: mostly sensible, with a few real preferences."""
     tactics = TeamTactics()
     for slider in _RANDOM_SLIDERS:
-        value = float(rng.normal(1.0, _SLIDER_SIGMA))
-        setattr(
-            tactics, slider, min(TACTIC_BIAS_MAX, max(TACTIC_BIAS_MIN, value))
-        )
+        setattr(tactics, slider, _slider_draw(rng))
     names = sorted(FORMATIONS)
     tactics.formation = names[int(rng.integers(len(names)))]
     return tactics
@@ -200,37 +254,29 @@ def random_tactics(rng: np.random.Generator) -> TeamTactics:
 # same seed would silently produce different tactics, formations and fixtures.
 # Drawn at or above 1.0 because below it the slider has no effect yet -- a
 # spread around 1.0 would show variety on half the teams that does nothing.
-_POSSESSION_SPREAD = 0.35
-
-
 def random_possession(rng: np.random.Generator) -> float:
-    """A possession preference between 1.0 (direct, the default) and 2.0."""
-    return float(min(TACTIC_BIAS_MAX, 1.0 + abs(rng.normal(0.0, _POSSESSION_SPREAD))))
+    """A possession preference between 1.0 (direct, the default) and 2.0:
+    the upper half of the slider draw, folded at neutral."""
+    return float(min(TACTIC_BIAS_MAX, 2.0 ** abs(float(rng.normal(0.0, _SLIDER_SIGMA_LOG2)))))
 
 
 # Crossing and lofted balls mean something on both sides of 1.0, so they are
 # spread around it. Their own generator for the same reason as possession.
-_BALL_STYLE_SIGMA = 0.30
-
-
 def random_ball_style(rng: np.random.Generator) -> tuple[float, float]:
     """(crossing, lofted) preferences around 1.0, clamped like every slider."""
-    return tuple(
-        float(min(TACTIC_BIAS_MAX, max(TACTIC_BIAS_MIN, rng.normal(1.0, _BALL_STYLE_SIGMA))))
-        for _ in range(2)
-    )
+    return tuple(_slider_draw(rng) for _ in range(2))
 
 
 # Sliders added since, on their own generator for the same reason. A new slider
 # goes here, or every AI team plays it at neutral.
-_LATER_SLIDERS: tuple[str, ...] = ("risk", "tempo", "press_aggression", "man_marking", "wing_attacks")
+_LATER_SLIDERS: tuple[str, ...] = ("risk", "tempo", "press_aggression", "man_marking", "wing_attacks",
+                                   "defensive_depth", "offensive_depth")
 
 
 def random_later_sliders(tactics: TeamTactics, rng: np.random.Generator) -> None:
     """Draw the later sliders, spread around 1.0 like the first ones."""
     for slider in _LATER_SLIDERS:
-        value = float(rng.normal(1.0, _SLIDER_SIGMA))
-        setattr(tactics, slider, min(TACTIC_BIAS_MAX, max(TACTIC_BIAS_MIN, value)))
+        setattr(tactics, slider, _slider_draw(rng))
 
 
 def _round_robin(n: int) -> list[list[tuple[int, int]]]:
@@ -289,11 +335,31 @@ def build_fixtures(team_ids: list[int], rng: np.random.Generator) -> list[Fixtur
 
 
 @dataclass(slots=True)
+class SeasonRecord:
+    """A finished season: the final tables, who moved, and which sliders the
+    varied sides changed, as (slider, old, new)."""
+    season: int
+    tables: dict[int, list[TableRow]]
+    promoted: list[int]
+    relegated: list[int]
+    changes: dict[int, list[tuple[str, float, float]]] = field(default_factory=dict)
+    # What was done to each changed side, in words: "varied", "crossed with
+    # Rostock", "made fresh: 4-4-2 to 3-5-2".
+    notes: dict[int, str] = field(default_factory=dict)
+
+
+@dataclass(slots=True)
 class Tournament:
     seed: int
     teams: list[TournamentTeam]
     fixtures: list[Fixture]
     user_team_id: int
+    season: int = 1
+    history: list[SeasonRecord] = field(default_factory=list)
+
+    @property
+    def divisions(self) -> int:
+        return max((t.division for t in self.teams), default=1)
 
     @property
     def matchdays(self) -> int:
@@ -333,11 +399,16 @@ class Tournament:
     def finished(self) -> bool:
         return all(f.played for f in self.fixtures)
 
-    def table(self) -> list[TableRow]:
-        """Standings, sorted the way a league table is: points, GD, goals, name."""
-        rows = {t.team_id: TableRow(t.team_id, t.name) for t in self.teams}
+    def table(self, division: int | None = None) -> list[TableRow]:
+        """Standings, sorted the way a league table is: points, GD, goals, name.
+        One league's when `division` is given, else every team's."""
+        rows = {
+            t.team_id: TableRow(t.team_id, t.name)
+            for t in self.teams
+            if division is None or t.division == division
+        }
         for fixture in self.fixtures:
-            if not fixture.played:
+            if not fixture.played or fixture.home_id not in rows or fixture.away_id not in rows:
                 continue
             home, away = rows[fixture.home_id], rows[fixture.away_id]
             home.played += 1
@@ -369,6 +440,7 @@ class Tournament:
         """
         return (
             self.seed * 100_003
+            + (self.season - 1) * 7_919_003
             + fixture.matchday * 1_009
             + fixture.home_id * 31
             + fixture.away_id
@@ -376,8 +448,11 @@ class Tournament:
 
     def build_match(self, fixture: Fixture) -> GameState:
         """A kickoff GameState for this fixture, using both teams' stored tactics."""
+        from .kits import match_kits
+
         home = self.team(fixture.home_id)
         away = self.team(fixture.away_id)
+        home_kit, away_kit = match_kits(home.name, away.name)
         state = build_test_state(
             match_id=f"md{fixture.matchday}-{home.name}-v-{away.name}",
             seed=self.match_seed(fixture),
@@ -385,11 +460,16 @@ class Tournament:
             away_name=away.name,
             home_tactics=home.tactics,
             away_tactics=away.tactics,
+            home_kit=home_kit,
+            away_kit=away_kit,
         )
         # Players are built fresh for every fixture, so stored overrides have to
         # be re-applied or they die with the previous match.
         _apply_player_biases(state.home_team, home.preset)
         _apply_player_biases(state.away_team, away.preset)
+        from .decisions import mind as _mind
+        state.home_team.mind = _mind.make(dict(home.mind) or None)
+        state.away_team.mind = _mind.make(dict(away.mind) or None)
         return state
 
     def record(
@@ -410,6 +490,71 @@ class Tournament:
         fixture.played = True
         if stats is not None:
             fixture.stats = stats
+
+    def start_next_season(self) -> SeasonRecord:
+        """Close a finished season and open the next, by the ladder's rules (the
+        user, 2026-11-14): the winner of each league goes up and the last goes
+        down. Then, by the league an AI side will play in NEXT season: League 4
+        is crossed with a random side of Leagues 1-2 (1..3 differing sliders
+        taken, its own formation kept) and one slider nudged; League 5 varies
+        1..5 sliders; League 6 becomes a fresh side. A league winner, a
+        runner-up and the user's side are never changed. Each league gets a new
+        double round-robin."""
+        if not self.finished:
+            raise ValueError("the season is not over")
+        rng = np.random.default_rng([abs(int(self.seed)), 16, self.season])
+        lowest = self.divisions
+        tables = {d: self.table(d) for d in range(1, lowest + 1)}
+        promoted: list[int] = []
+        relegated: list[int] = []
+        kept: set[int] = set()
+        for d, rows in tables.items():
+            for i, row in enumerate(rows):
+                team = self.team(row.team_id)
+                if i < PROMOTED and d > 1:
+                    team.division = d - 1
+                    promoted.append(team.team_id)
+                elif i >= len(rows) - PROMOTED and d < lowest:
+                    team.division = d + 1
+                    relegated.append(team.team_id)
+                if i <= 1:
+                    kept.add(team.team_id)        # the winner and the runner-up keep their tactics
+        changes: dict[int, list[tuple[str, float, float]]] = {}
+        notes: dict[int, str] = {}
+        # In table order of the season just played, so a seed varies the same.
+        for row in (r for d in sorted(tables) for r in tables[d]):
+            team = self.team(row.team_id)
+            if team.is_user or team.team_id in kept or team.division <= lowest - 3:
+                continue
+            if team.division == lowest:
+                was = team.preset.tactics
+                now = fresh_tactics(rng)
+                team.preset = TacticsPreset(name="Default", tactics=now)
+                changes[team.team_id] = [
+                    (s, float(getattr(was, s)), float(getattr(now, s))) for s in ALL_SLIDERS
+                    if abs(float(getattr(was, s)) - float(getattr(now, s))) > 1e-9
+                ]
+                notes[team.team_id] = f"made fresh: {was.formation} to {now.formation}"
+            elif team.division == lowest - 1:
+                changes[team.team_id] = vary_sliders(team.preset.tactics, rng)
+                notes[team.team_id] = "varied"
+            else:
+                # A donor from next season's Leagues 1 and 2 (their tactics never change here).
+                donors = [t for t in self.teams if t.division <= 2 and t.team_id != team.team_id]
+                donor = donors[int(rng.integers(len(donors)))]
+                taken = cross_sliders(team.preset.tactics, donor.preset.tactics, rng)
+                changes[team.team_id] = taken + nudge_sliders(team.preset.tactics, rng, count=1)
+                notes[team.team_id] = f"crossed with {donor.name}"
+        record = SeasonRecord(
+            season=self.season, tables=tables, promoted=promoted,
+            relegated=relegated, changes=changes, notes=notes,
+        )
+        self.history.append(record)
+        self.season += 1
+        for team in self.teams:
+            team.division_history.append(team.division)
+        self.fixtures = season_fixtures(self.teams, self.seed, self.season)
+        return record
 
 
 def _apply_player_biases(team, preset: TacticsPreset) -> None:
@@ -460,13 +605,159 @@ def capture_player_biases(team) -> dict[int, dict[str, float]]:
     return captured
 
 
+# Few sliders per team (the user, 2026-11-05: "no more complete randomness ...
+# choose a random number of parameters up to 5 and only vary them, so I can
+# judge things better"). Each AI side varies 1..VARIED_MAX sliders, chosen at
+# random from all of them; the rest stay at 1.0. A varied one is set clearly
+# off neutral -- 2 ** +-U(VARIED_LOG2_MIN, 1), so 0.5..0.84 or 1.19..2.0 --
+# since a draw of 1.05 would show nothing; Possession only upward, as below 1.0
+# it does nothing yet. FB_TOURNEY_VARIED=0: every slider drawn, as before.
+VARIED_MAX = int(__import__("os").environ.get("FB_TOURNEY_VARIED", "5"))
+VARIED_LOG2_MIN = 0.25
+ALL_SLIDERS: tuple[str, ...] = _RANDOM_SLIDERS + ("possession", "crossing", "lofted") + _LATER_SLIDERS
+
+
+def vary_sliders(
+    tactics: TeamTactics, rng: np.random.Generator, max_count: int | None = None,
+) -> list[tuple[str, float, float]]:
+    """Give 1..max_count (VARIED_MAX) random sliders a new value clearly off
+    neutral -- 2 ** +-U(VARIED_LOG2_MIN, 1), Possession only upward -- and leave
+    the rest as they are. Returns (slider, old, new) for each one changed."""
+    top = VARIED_MAX if max_count is None else max_count
+    k = int(rng.integers(1, max(1, top) + 1))
+    chosen = tuple(str(x) for x in rng.choice(ALL_SLIDERS, size=k, replace=False))
+    changed: list[tuple[str, float, float]] = []
+    for slider in chosen:
+        size = float(rng.uniform(VARIED_LOG2_MIN, 1.0))
+        up = slider == "possession" or bool(rng.random() < 0.5)
+        value = min(TACTIC_BIAS_MAX, max(TACTIC_BIAS_MIN, 2.0 ** (size if up else -size)))
+        changed.append((slider, float(getattr(tactics, slider)), value))
+        setattr(tactics, slider, value)
+    return changed
+
+
+def few_varied_sliders(tactics: TeamTactics, rng: np.random.Generator) -> tuple[str, ...]:
+    """Set every slider to 1.0 but 1..VARIED_MAX random ones, which are set
+    clearly off neutral. Returns the varied ones. The formation is untouched."""
+    for slider in ALL_SLIDERS:
+        setattr(tactics, slider, 1.0)
+    return tuple(slider for slider, _, _ in vary_sliders(tactics, rng))
+
+
+def cross_sliders(tactics: TeamTactics, donor: TeamTactics, rng: np.random.Generator) -> list[tuple[str, float, float]]:
+    """1..CROSS_MAX of the sliders in which the side and the donor differ take
+    the donor's value (also the donor's neutral value where the side has an
+    odd one). The formation stays the side's own."""
+    differ = [s for s in ALL_SLIDERS if abs(float(getattr(tactics, s)) - float(getattr(donor, s))) > 1e-9]
+    if not differ:
+        return []
+    k = min(len(differ), int(rng.integers(1, CROSS_MAX + 1)))
+    out: list[tuple[str, float, float]] = []
+    for slider in (str(x) for x in rng.choice(differ, size=k, replace=False)):
+        old, new = float(getattr(tactics, slider)), float(getattr(donor, slider))
+        setattr(tactics, slider, new)
+        out.append((slider, old, new))
+    return out
+
+
+def nudge_sliders(tactics: TeamTactics, rng: np.random.Generator, count: int | None = None) -> list[tuple[str, float, float]]:
+    """1 or 2 sliders (or `count`) moved a little from where they are."""
+    k = int(rng.integers(1, 3)) if count is None else count
+    out: list[tuple[str, float, float]] = []
+    for slider in (str(x) for x in rng.choice(ALL_SLIDERS, size=k, replace=False)):
+        old = float(getattr(tactics, slider))
+        low = 1.0 if slider == "possession" else TACTIC_BIAS_MIN      # possession does nothing below 1
+        size = float(rng.uniform(*NUDGE_LOG2))
+        up = bool(rng.random() < 0.5)
+        new = old * 2.0 ** (size if up else -size)
+        if new > TACTIC_BIAS_MAX or new < low:                         # at the limit: the other way
+            new = old * 2.0 ** (-size if up else size)
+        new = min(TACTIC_BIAS_MAX, max(low, new))
+        setattr(tactics, slider, new)
+        out.append((slider, old, new))
+    return out
+
+
+def fresh_tactics(rng: np.random.Generator) -> TeamTactics:
+    """How a new side is made: a random formation, every slider neutral but
+    1..5, which are set clearly off neutral."""
+    tactics = TeamTactics()
+    names = sorted(FORMATIONS)
+    tactics.formation = names[int(rng.integers(len(names)))]
+    few_varied_sliders(tactics, rng)
+    return tactics
+
+
+def season_fixtures(teams: list[TournamentTeam], seed: int, season: int) -> list[Fixture]:
+    """Every league's double round-robin for one season, on shared matchdays.
+    The order within a league is shuffled per season, so who meets whom when
+    changes from one season to the next."""
+    rng = np.random.default_rng([abs(int(seed)), 7, season])
+    fixtures: list[Fixture] = []
+    for division in sorted({t.division for t in teams}):
+        ids = [t.team_id for t in teams if t.division == division]
+        ids = [ids[int(i)] for i in rng.permutation(len(ids))]
+        for fixture in build_fixtures(ids, rng):
+            fixture.division = division
+            fixtures.append(fixture)
+    fixtures.sort(key=lambda f: (f.matchday, f.division))
+    return fixtures
+
+
 def create_tournament(seed: int = 0, user_team_index: int = 0) -> Tournament:
-    """Eighteen teams with German city names; every side but the user's gets a
-    random tactical identity, kept for the whole season."""
+    """This build's game: the sides of the mind ladder after its season 131, each
+    with its mind frozen, and Freiburg (the engine's own mind) as the user's
+    side. Only tactics change. `seed` and `user_team_index` are not used."""
+    return ladder_tournament()
+
+
+def ladder_tournament() -> Tournament:
+    """The ladder's sides, leagues and tactics at the start of its current
+    season (ladder_start.py), all fixtures unplayed, the finished seasons as
+    history."""
+    from . import ladder_start as L
+
+    teams: list[TournamentTeam] = []
+    for index, name in enumerate(CITY_NAMES):
+        division, formation, sliders = L.TEAMS[name]
+        tactics = TeamTactics()
+        tactics.formation = formation
+        for slider, value in sliders.items():
+            setattr(tactics, slider, float(value))
+        mind = L.MINDS[name]
+        teams.append(TournamentTeam(
+            team_id=index + 1, name=name, is_user=name == L.USER,
+            preset=TacticsPreset(name="Default", tactics=tactics),
+            division=division, division_history=[division],
+            mind=dict(mind["values"]), mind_label=mind["label"], mind_how=mind["how"],
+        ))
+    ids = {t.name: t.team_id for t in teams}
+    history = [
+        SeasonRecord(
+            season=season,
+            tables={d: [TableRow(ids[n], n, w + dr + l, w, dr, l, gf, ga) for n, w, dr, l, gf, ga in rows]
+                    for d, rows in tables.items()},
+            promoted=[ids[n] for n in up], relegated=[ids[n] for n in down],
+            changes={ids[n]: [tuple(m) for m in moves] for n, (_, moves) in changed.items()},
+            notes={ids[n]: note for n, (note, _) in changed.items()},
+        )
+        for season, tables, up, down, changed in L.HISTORY
+    ]
+    return Tournament(
+        seed=L.SEED, teams=teams, fixtures=season_fixtures(teams, L.SEED, L.SEASON),
+        user_team_id=ids[L.USER], season=L.SEASON, history=history,
+    )
+
+
+def random_tournament(seed: int = 0, user_team_index: int = 0) -> Tournament:
+    """24 teams with German city names in leagues drawn at random; every
+    side but the user's gets a random tactical identity, kept until it is
+    relegated."""
     rng = np.random.default_rng(seed)
     possession_rng = np.random.default_rng([abs(int(seed)), 1])
     style_rng = np.random.default_rng([abs(int(seed)), 2])
     later_rng = np.random.default_rng([abs(int(seed)), 3])
+    varied_rng = np.random.default_rng([abs(int(seed)), 4])
     names = list(CITY_NAMES)
     teams: list[TournamentTeam] = []
     for index, name in enumerate(names):
@@ -478,6 +769,10 @@ def create_tournament(seed: int = 0, user_team_index: int = 0) -> Tournament:
             tactics.possession = random_possession(possession_rng)
             tactics.crossing, tactics.lofted = random_ball_style(style_rng)
             random_later_sliders(tactics, later_rng)
+            if VARIED_MAX > 0:
+                # The full draw above still runs, so a seed's formations and
+                # fixtures are what they were; then all but a few go back to 1.0.
+                few_varied_sliders(tactics, varied_rng)
         teams.append(
             TournamentTeam(
                 team_id=index + 1,
@@ -486,10 +781,118 @@ def create_tournament(seed: int = 0, user_team_index: int = 0) -> Tournament:
                 preset=TacticsPreset(name="Default", tactics=tactics),
             )
         )
-    fixtures = build_fixtures([t.team_id for t in teams], rng)
+    order = np.random.default_rng([abs(int(seed)), 5]).permutation(len(teams))
+    for place, index in enumerate(order):
+        teams[int(index)].division = 1 + place // DIVISION_SIZE
+        teams[int(index)].division_history = [teams[int(index)].division]
+    # The user's side always starts in the lowest league (the user,
+    # 2026-11-09): if the draw put it higher, it swaps places with the first
+    # side drawn into League 4, and the rest of the draw stands.
+    user = teams[user_team_index]
+    if user.division != DIVISIONS:
+        other = next(t for t in teams if t.division == DIVISIONS)
+        other.division, user.division = user.division, DIVISIONS
+        other.division_history = [other.division]
+        user.division_history = [user.division]
+    fixtures = season_fixtures(teams, seed, 1)
     return Tournament(
         seed=seed,
         teams=teams,
         fixtures=fixtures,
         user_team_id=teams[user_team_index].team_id,
     )
+
+
+def squad_of(team: TournamentTeam) -> list:
+    """The eleven a match would field for this team, built exactly as
+    build_match builds them (stored tactics, then the stored per-slot
+    overrides), attacking to the right. Their assigned_pos is the station the
+    shape gives them at kick-off. Read-only: nothing here touches the team."""
+    state = build_test_state(seed=0, kickoff_team=1, home_tactics=team.tactics)
+    _apply_player_biases(state.home_team, team.preset)
+    return state.home_team.players
+
+
+def place_slot(team: TournamentTeam, slot: int, x: float, y: float) -> None:
+    """Move one of the team's players so his kick-off station (what the Team
+    page shows: depth, breadth, compactness and his own overrides applied,
+    attacking right) lands on (x, y), or as near as the limits allow.
+
+    What is stored is the slot in formation coordinates, under the sliders --
+    so the sliders keep acting on the custom shape. That means inverting the
+    station transform, which is solved numerically: a few Newton steps on each
+    axis, each slope measured by building the squad again.
+    """
+    from .formations import clamp_custom, formation_slots
+
+    tactics = team.preset.tactics
+    slots = formation_slots(tactics.formation, tactics.custom_slots)
+    if not 0 <= slot < len(slots):
+        raise ValueError(f"Slot {slot} is outside the squad (0-{len(slots) - 1})")
+    if slots[slot][0] == "GK":
+        raise ValueError("The keeper's station cannot be moved")
+    custom = {s: (sx, sy) for s, sx, sy in tactics.custom_slots}
+
+    def station(bx: float, by: float):
+        custom[slot] = (bx, by)
+        tactics.custom_slots = tuple((s, cx, cy) for s, (cx, cy) in sorted(custom.items()))
+        return squad_of(team)[slot].assigned_pos
+
+    bx, by = clamp_custom(slots[slot][1], slots[slot][2])
+    for _ in range(12):
+        p = station(bx, by)
+        ex, ey = x - float(p[0]), y - float(p[1])
+        if abs(ex) < 0.05 and abs(ey) < 0.05:
+            break
+        q = station(*clamp_custom(bx + 1.0, by + 1.0))
+        sx = float(q[0] - p[0]) if bx + 1.0 <= 100.0 else 1.0
+        sy = float(q[1] - p[1])
+        # A flat slope means a clamp (touchline, goal line): step plainly.
+        sx = sx if abs(sx) > 0.2 else 1.0
+        sy = sy if abs(sy) > 0.2 else 1.0
+        nbx, nby = clamp_custom(bx + ex / sx, by + ey / sy)
+        if abs(nbx - bx) < 1e-6 and abs(nby - by) < 1e-6:
+            break
+        bx, by = nbx, nby
+    station(bx, by)
+
+
+RUN_MIN_M = 2.0
+
+
+def set_run(team: TournamentTeam, slot: int, x: float, y: float) -> None:
+    """Draw one player's run (decisions/runs.py): from his kick-off station,
+    as the Team page shows it, to (x, y). Stored as the offset from the
+    station, attacking right, so it moves with him and with the shape. A run
+    shorter than RUN_MIN_M removes his arrow."""
+    from .constants import PITCH_LENGTH, PITCH_WIDTH
+
+    tactics = team.preset.tactics
+    squad = squad_of(team)
+    if not 0 <= slot < len(squad):
+        raise ValueError(f"Slot {slot} is outside the squad (0-{len(squad) - 1})")
+    if squad[slot].position == "GK":
+        raise ValueError("The keeper does not make runs")
+    x = min(max(float(x), 0.0), PITCH_LENGTH)
+    y = min(max(float(y), 0.0), PITCH_WIDTH)
+    sx, sy = (float(v) for v in squad[slot].assigned_pos)
+    runs = {int(s): (dx, dy) for s, dx, dy in getattr(tactics, "custom_runs", ())}
+    if ((x - sx) ** 2 + (y - sy) ** 2) ** 0.5 < RUN_MIN_M:
+        runs.pop(slot, None)
+    else:
+        runs[slot] = (round(x - sx, 2), round(y - sy, 2))
+    tactics.custom_runs = tuple((s, dx, dy) for s, (dx, dy) in sorted(runs.items()))
+
+
+def clear_run(team: TournamentTeam, slot: int) -> None:
+    tactics = team.preset.tactics
+    tactics.custom_runs = tuple(r for r in getattr(tactics, "custom_runs", ()) if int(r[0]) != slot)
+
+
+def reset_runs(team: TournamentTeam) -> None:
+    team.preset.tactics.custom_runs = ()
+
+
+def reset_slots(team: TournamentTeam) -> None:
+    """Back to the formation's own stations."""
+    team.preset.tactics.custom_slots = ()

@@ -20,6 +20,7 @@ from .formations import (
     FORMATIONS,
     SQUAD_SIZE,
     apply_formation,
+    formation_slots,
     slot_position,
 )
 from .models import Ball, GameState, Player, Team, TeamTactics
@@ -38,7 +39,9 @@ def _make_player(
     slot_y: float,
     speed_q: float = 70.0,
     strength_q: float = 70.0,
-    intelligence_q: float = 70.0,
+    # The database default (db/models.py) and the level today's engine plays
+    # at (constants.INTEL_REFERENCE, decision D-20).
+    intelligence_q: float = 50.0,
     passing_q: float = 70.0,
     goalkeeping_q: float = 40.0,
     shooting_q: float = 70.0,
@@ -64,6 +67,7 @@ def _make_player(
         runway_signal=None,
         shooting=shooting_q,
         dribbling=dribbling_q,
+        facing=np.array([float(direction), 0.0]),
     )
 
 
@@ -76,6 +80,8 @@ def build_test_state(
     away_name: str = "Away FC",
     home_tactics: "TeamTactics | None" = None,
     away_tactics: "TeamTactics | None" = None,
+    home_kit: "Kit | None" = None,
+    away_kit: "Kit | None" = None,
 ) -> GameState:
     """
     Creates a kickoff GameState with two generic teams.
@@ -98,7 +104,8 @@ def build_test_state(
     home_formation = home_tactics.formation if home_tactics is not None else formation
     away_formation = away_tactics.formation if away_tactics is not None else formation
 
-    def build_side(prefix: str, team_id: int, direction: int, shape: str, first_id: int):
+    def build_side(prefix: str, team_id: int, direction: int, shape: str, first_id: int,
+                   custom: tuple = ()):
         return [
             # Ids are 1..11 (home) and 12..22 (away): disjoint, and no gap.
             _make_player(
@@ -110,14 +117,20 @@ def build_test_state(
                 slot_x=sx,
                 slot_y=sy,
             )
-            for i, (pos, sx, sy) in enumerate(FORMATIONS[shape])
+            for i, (pos, sx, sy) in enumerate(formation_slots(shape, custom))
         ]
 
-    home_players = build_side("Home", 1, 1, home_formation, 1)
-    away_players = build_side("Away", 2, -1, away_formation, 1 + SQUAD_SIZE)
+    home_players = build_side("Home", 1, 1, home_formation, 1,
+                              home_tactics.custom_slots if home_tactics is not None else ())
+    away_players = build_side("Away", 2, -1, away_formation, 1 + SQUAD_SIZE,
+                              away_tactics.custom_slots if away_tactics is not None else ())
 
-    home_team = Team(team_id=1, name=home_name, players=home_players, direction=1)
-    away_team = Team(team_id=2, name=away_name, players=away_players, direction=-1)
+    from .kits import DEFAULT_AWAY_KIT, DEFAULT_HOME_KIT
+
+    home_team = Team(team_id=1, name=home_name, players=home_players, direction=1,
+                     kit=home_kit or DEFAULT_HOME_KIT)
+    away_team = Team(team_id=2, name=away_name, players=away_players, direction=-1,
+                     kit=away_kit or DEFAULT_AWAY_KIT)
     # Tournament teams carry their tactics between matches, so a caller may hand
     # in a stored set. Copied, never aliased: the match must not write back into
     # the tournament's record except where we explicitly choose to.
@@ -166,6 +179,9 @@ def build_test_state(
     # overwriting it here pinned the striker to the halfway line for the entire
     # match, so no attacker ever entered the box.
     ball.owner_id = kickoff_taker.player_id
+    from .physics import RESTART_LAW
+    if RESTART_LAW:
+        ball.restart_taker_id, ball.restart_kind = kickoff_taker.player_id, "kickoff"
 
     return GameState(
         tick=0,

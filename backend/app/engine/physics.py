@@ -1,8 +1,16 @@
 from __future__ import annotations
 
 import numpy as np
+from . import soft as _soft
+from . import luck as _luck
 
+from .decisions import mind as _mind
+from . import push as _push
+from . import restart_runs as _restart_runs
 from .constants import (
+    BODY_PASSES,
+    BODY_RADIUS,
+    BODY_REACH_HEIGHT,
     CORNER_PAUSE_TICKS,
     BOX_CLEARANCE,
     GK_GATHER_SPEED,
@@ -48,11 +56,40 @@ from .constants import (
 )
 from .ball_flight import airborne, step
 from .models import Ball, GameState, Player
+from . import kinematics
 
 BallDelta = tuple[np.ndarray, np.ndarray, str, float, float]
 
 
 _EPS = 1e-9
+
+# The law at every restart (FB_RESTART_LAW, default on; the user, 2026-11-22:
+# "Players can start throw-ins in front of them and go on with dribbling. In
+# football, throw-ins should first go to a teammate and the thrower cannot
+# touch ball before someone else does. The same goes for corner kick."): the
+# taker of a throw-in, corner, goal kick, kick-off or free kick has to play it
+# to someone -- he cannot dribble off with it (on_ball.on_ball_decision) and he
+# cannot take the ball again until another player has touched it
+# (resolve_possession). Off: as before, the taker is an ordinary carrier.
+RESTART_LAW = __import__("os").environ.get("FB_RESTART_LAW", "1") != "0"
+
+
+def mark_restart_taker(state: GameState, player: Player | None, kind: str) -> None:
+    """`player` has the ball to take a restart of `kind`."""
+    ball = state.ball
+    if RESTART_LAW and player is not None:
+        ball.restart_taker_id, ball.restart_kind = player.player_id, kind
+    else:
+        ball.restart_taker_id, ball.restart_kind = None, None
+
+
+def clear_restart_taker(ball: Ball) -> None:
+    """Another player has touched the ball, or it is dead again."""
+    ball.restart_taker_id, ball.restart_kind = None, None
+
+
+def restart_taker_of(ball: Ball) -> int | None:
+    return getattr(ball, "restart_taker_id", None) if RESTART_LAW else None
 
 
 def compute_ball_update(ball: Ball) -> BallDelta:
@@ -114,9 +151,107 @@ SWEPT_CAPTURE = True
 BLOCK_DEFLECT = __import__("os").environ.get("FB_BLOCK_DEFLECT", "1") != "0"
 
 
+# ── The woodwork (2026-12-08, GameState.woodwork; the user: "ball can bounce off the post sometimes?") ─────────────
+# The posts are upright cylinders at the goal mouth's corners, the bar a cylinder along the goal line at
+# CROSSBAR_HEIGHT, both POST_RADIUS thick; the ball is BALL_RADIUS. The ball's path in the tick (from where it was,
+# its position less its velocity, at its height less vz) is tested against the posts in the ground plane (below the
+# bar) and against the bar in the upright plane along the goal line (between the posts); at the first contact it is
+# reflected about the contact's normal, keeping WOODWORK_RESTITUTION of its pace into the wood and all of its pace
+# along it, and is loose (like a parried shot; its shooter keeps the credit if it goes in).
+POST_RADIUS = 0.06
+BALL_RADIUS = 0.11
+WOODWORK_RESTITUTION = 0.6
+
+
+def _first_contact(p0x: float, p0y: float, p1x: float, p1y: float, cx: float, cy: float, r: float):
+    """The first t in [0, 1] at which the path p0 -> p1 comes within r of c (None: it does not, or starts inside)."""
+    dx = p1x - p0x
+    dy = p1y - p0y
+    fx = p0x - cx
+    fy = p0y - cy
+    a = dx * dx + dy * dy
+    c = fx * fx + fy * fy - r * r
+    if a < 1e-12 or c < 0.0:
+        return None
+    b = 2.0 * (fx * dx + fy * dy)
+    disc = b * b - 4.0 * a * c
+    if disc < 0.0:
+        return None
+    t = (-b - float(np.sqrt(disc))) / (2.0 * a)
+    return t if 0.0 <= t <= 1.0 else None
+
+
+def _woodwork(state: GameState) -> bool:
+    """The ball off a post or the bar this tick (True: it hit one)."""
+    ball = state.ball
+    if ball.owner_id is not None:
+        return False
+    vx = float(ball.velocity[0])
+    vy = float(ball.velocity[1])
+    if vx == 0.0 and vy == 0.0:
+        return False
+    x1 = float(ball.pos[0])
+    y1 = float(ball.pos[1])
+    x0 = x1 - vx
+    y0 = y1 - vy
+    h1 = float(ball.height)
+    h0 = h1 - float(ball.vz)
+    r = POST_RADIUS + BALL_RADIUS
+    best = None
+    for gx in (LEFT_GOAL_X, RIGHT_GOAL_X):
+        if min(x0, x1) > gx + r or max(x0, x1) < gx - r:
+            continue
+        for gy in (GOAL_TOP_Y, GOAL_BOTTOM_Y):
+            t = _first_contact(x0, y0, x1, y1, gx, gy, r)
+            if t is not None and h0 + t * (h1 - h0) <= CROSSBAR_HEIGHT and (best is None or t < best[0]):
+                best = (t, 0, gx, gy)
+        t = _first_contact(x0, h0, x1, h1, gx, CROSSBAR_HEIGHT, r)
+        if t is not None and GOAL_TOP_Y <= y0 + t * (y1 - y0) <= GOAL_BOTTOM_Y and (best is None or t < best[0]):
+            best = (t, 1, gx, 0.0)
+    if best is None:
+        return False
+    t, bar, gx, gy = best
+    cx = x0 + t * (x1 - x0)
+    cy = y0 + t * (y1 - y0)
+    ch = h0 + t * (h1 - h0)
+    k = 1.0 + WOODWORK_RESTITUTION
+    if bar == 0:
+        n0 = (cx - gx) / r
+        n1 = (cy - gy) / r
+        vn = vx * n0 + vy * n1
+        if vn >= 0.0:
+            return False
+        vx = vx - k * vn * n0
+        vy = vy - k * vn * n1
+        ball.pos = np.array([gx + n0 * (r + 0.02), gy + n1 * (r + 0.02)])
+        ball.height = max(ch, 0.0)
+    else:
+        n0 = (cx - gx) / r
+        n2 = (ch - CROSSBAR_HEIGHT) / r
+        vz = float(ball.vz)
+        vn = vx * n0 + vz * n2
+        if vn >= 0.0:
+            return False
+        vx = vx - k * vn * n0
+        vz = vz - k * vn * n2
+        ball.pos = np.array([gx + n0 * (r + 0.02), cy])
+        ball.height = max(CROSSBAR_HEIGHT + n2 * (r + 0.02), 0.0)
+        ball.vz = vz
+    ball.velocity = np.array([vx, vy])
+    ball.state = "in_pass"
+    sid = ball.last_shooter_id
+    who = next((p for p in state.all_players() if p.player_id == sid), None) if sid is not None else None
+    what = "the bar" if bar else "the post"
+    state.add_event("woodwork", ball.last_toucher_team_id, who.name if who is not None else None,
+                    f"{who.name if who is not None else 'The ball'} hits {what}")
+    return True
+
+
 def resolve_possession(state: GameState) -> None:
     """Detect goals, handle out-of-bounds restarts, and transfer possession."""
     ball = state.ball
+    if getattr(state, "woodwork", False):
+        _woodwork(state)
 
     # ── Goal detection ───────────────────────────────────────────────────────
     # A goal at x=0 is scored by whoever attacks leftward, and vice versa.
@@ -188,6 +323,8 @@ def resolve_possession(state: GameState) -> None:
                 continue
             if ball.height > GK_REACH_HEIGHT:
                 continue   # over his hands
+            if restart_taker_of(ball) == keeper.player_id:
+                continue   # his own goal kick: not before someone else has touched it
             if _segment_gap(keeper.pos, prev, ball.pos) > keeper_reach(keeper, ball.height):
                 continue
             # ...and he cannot re-gather the ball he has just distributed. The
@@ -201,15 +338,17 @@ def resolve_possession(state: GameState) -> None:
                 and state.tick - ball.last_pass_tick <= GK_RERECEIVE_LOCKOUT
             ):
                 continue
-            if ball.state == "in_shot":
-                # He has gathered a struck ball: that is a save, credited to
-                # the keeper's own side.
-                state.stats.side(state, keeper.team_id).saves += 1
+            # He has got to a loose ball: a save, credited to the keeper's own
+            # side, only if it is a shot he kept out (shot_stats).
+            from .shot_stats import keeper_stopped
+
+            keeper_stopped(state, keeper)
             if speed > GK_GATHER_SPEED:
                 # Too hot to hold: he gets a hand to it and PARRIES. Before,
                 # anything faster than he could catch simply went through him.
                 _parry(state, keeper, own_goal_x)
                 return
+            clear_restart_taker(ball)
             _give_possession(state, ball, keeper)
             ball.pos = keeper.pos.copy()
             # Both sides reform, exactly as at a goal kick: the keeper has the
@@ -220,7 +359,7 @@ def resolve_possession(state: GameState) -> None:
             _restation_all(state)
             keeper.pos = keeper_pos
             ball.pos = keeper_pos.copy()
-            state.gk_hold_ticks = GK_HOLD_TICKS
+            state.gk_hold_ticks = _mind.of(state.get_team(keeper.team_id), keeper).GK_HOLD_TICKS
             state.add_event(
                 "gk_hold", keeper.team_id, keeper.name,
                 f"{keeper.name} gathers it",
@@ -252,13 +391,23 @@ def resolve_possession(state: GameState) -> None:
         # simply taken by the man it runs into.
         deflects = BLOCK_DEFLECT and ball.state in ("in_shot", "in_pass")
         blockers: list[Player] = []
+        taker_id = restart_taker_of(ball)
         for player in (state.all_players() if reachable else ()):
             if ball.no_capture_id == player.player_id and state.tick <= ball.no_capture_until:
                 continue   # he has just kicked or miscontrolled it
+            if taker_id == player.player_id:
+                continue   # he took the restart: not before someone else has touched it
             if struck and player.team_id != ball.last_toucher_team_id:
                 # Just struck past him: no time to react, only a block.
                 if _blocks(player, ball, state.ball_prev_pos):
-                    if deflects:
+                    from . import dice2 as _dice2
+                    if deflects and _dice2.ON:
+                        from .decisions.control import easy_speed as _easy
+                        if speed <= _easy(player):
+                            on_ball.append((player, 0.0))   # dice 2: slow enough to take, the block is a tame
+                        else:
+                            blockers.append(player)
+                    elif deflects:
                         blockers.append(player)
                     else:
                         on_ball.append((player, 0.0))
@@ -277,7 +426,12 @@ def resolve_possession(state: GameState) -> None:
             # decisions assumed 1.0 m had players move to exactly where they
             # planned to take a ball and watch it roll past them.
             reach = keeper_reach(player, ball.height) if player.position == "GK" else control_radius_of(player)
-            if d < reach:
+            if _soft.SOFT_BRANCH:
+                # A soft edge (soft.py): the chance falls from 1 to 0 over CAPTURE_BAND around his reach.
+                near = _soft.chance(state, "capture", player, 1.0 - _soft.ramp(d, reach, _soft.CAPTURE_BAND))
+            else:
+                near = d < reach
+            if near and not _reach_blocked(state, player, ball, state.ball_prev_pos if swept else None):
                 on_ball.append((player, d))
 
         if blockers:
@@ -300,10 +454,15 @@ def resolve_possession(state: GameState) -> None:
             # every 50/50 contest. Break ties with the seeded RNG instead.
             best = max(team_strength.values())
             tied = [tid for tid, v in team_strength.items() if v >= best - 1e-9]
+            from . import dice2 as _dice2
             if len(tied) == 1:
                 winning_team_id = tied[0]
+            elif _dice2.ON:
+                # dice 2: the player nearer the ball wins it; a level distance by the per-match tie-break order
+                from .game_loop import _tiebreak_rank
+                winning_team_id = _dice2.contest_winner_team(on_ball, tied, _tiebreak_rank(state))
             else:
-                winning_team_id = tied[int(state.rng.integers(len(tied)))]
+                winning_team_id = tied[int(_luck.rng(state, "contest_tie").integers(len(tied)))]
             # Strongest player on winning team takes possession
             winner = max(team_players[winning_team_id], key=lambda p: p.strength)
             # A pass is completed when a TEAMMATE of the passer collects it --
@@ -324,11 +483,14 @@ def resolve_possession(state: GameState) -> None:
                         state.stats.player(state, passer).passes_completed += 1
                         if ball.is_cross:
                             state.stats.side(state, winner.team_id).crosses_completed += 1
+                        if ball.to_runner:
+                            state.stats.side(state, winner.team_id).run_passes_completed += 1
                     else:
                         # Cut out. Charged to the PASSER -- the rules ask "are my
                         # passes being intercepted", which is a question about
                         # his choice of ball, not about the interceptor.
                         state.stats.player(state, passer).passes_intercepted += 1
+                        state.stats.side(state, winner.team_id).interceptions += 1
             if (
                 ball.state == "in_dribble"
                 and ball.last_dribbler_id is not None
@@ -342,6 +504,7 @@ def resolve_possession(state: GameState) -> None:
                     state.stats.player(state, carrier).dribbles_lost += 1
                 ball.last_dribbler_id = None
             state.stats.player(state, winner).touches += 1
+            clear_restart_taker(ball)           # another player has it: the restart is over
             # Offside: flagged when the ball was PLAYED, penalised only now
             # that he has actually received it. Standing in an offside position
             # is not an offence -- being involved in play from one is.
@@ -357,7 +520,14 @@ def resolve_possession(state: GameState) -> None:
             # He reaches out and takes it to his feet. Left where it was caught
             # -- up to his full reach, a metre away -- his next touch or pass
             # left from there, and the ball turned without ever reaching him.
-            ball.pos = winner.pos.copy()
+            if kinematics.GATHER and not own_touch:
+                # ...but not in one tick: it stops where his foot met it on its
+                # path, and game_loop brings it in (BALL_GATHER_PER_TICK). His
+                # own dribble touch he simply runs onto, as before: the next
+                # touch is solved from his feet.
+                ball.pos = _nearest_on_path(winner.pos, state.ball_prev_pos if swept else None, ball.pos)
+            else:
+                ball.pos = winner.pos.copy()
             if winner.position != "GK" and not own_touch:
                 from .decisions.control import easy_speed, relative_speed
 
@@ -413,9 +583,14 @@ def _deflect(state: GameState, blocker: Player, start: np.ndarray) -> None:
         n = (d + v * (-half_b - np.sqrt(disc))) / BLOCK_RADIUS
     if float(np.dot(v, n)) < 0.0:           # coming into him: bounces off
         v = v - 2.0 * float(np.dot(v, n)) * n
-    angle = float(state.rng.uniform(-BLOCK_SPREAD, BLOCK_SPREAD))
-    c, s = np.cos(angle), np.sin(angle)
-    v = np.array([c * v[0] - s * v[1], s * v[0] + c * v[1]])
+    from . import dice2 as _dice2
+    aimed = _dice2.block_direction(state, blocker, speed) if _dice2.ON else None
+    if aimed is not None:
+        v = aimed           # dice 2: where he sends it, within his body's reach; the pace is not his to choose
+    else:
+        angle = float(_luck.rng(state, "block_angle", blocker).uniform(-BLOCK_SPREAD, BLOCK_SPREAD))
+        c, s = np.cos(angle), np.sin(angle)
+        v = np.array([c * v[0] - s * v[1], s * v[0] + c * v[1]])
     ball.velocity = v * speed * BLOCK_RESTITUTION
     ball.pos = blocker.pos + v * BLOCK_RADIUS
     ball.ground()
@@ -428,7 +603,86 @@ def _deflect(state: GameState, blocker: Player, start: np.ndarray) -> None:
     ball.offside_suspects = frozenset()
     ball.no_capture_id = blocker.player_id
     ball.no_capture_until = state.tick + BLOCK_LOCKOUT_TICKS
+    clear_restart_taker(ball)
     state.ball_prev_pos = None
+
+
+def _nearest_on_path(point: np.ndarray, prev: np.ndarray | None, now: np.ndarray) -> np.ndarray:
+    """The point of the ball's path this tick (prev -> now) nearest `point`."""
+    if prev is None:
+        return now.copy()
+    ab = now - prev
+    n2 = float(np.dot(ab, ab))
+    t = 0.0 if n2 < 1e-12 else min(1.0, max(0.0, float(np.dot(point - prev, ab)) / n2))
+    return prev + ab * t
+
+
+def _reach_blocked(state: GameState, player: Player, ball: Ball, prev: np.ndarray | None) -> bool:
+    """Is another player's body between him and a low ball (FB_BODIES)? He
+    reaches for the nearest point of its path this tick; a body whose disc his
+    line to it crosses is in the way -- the receiver or dribbler in front of
+    him, or whoever already stands on the ball."""
+    if not kinematics.BODIES or ball.height > BODY_REACH_HEIGHT:
+        return False
+    if prev is None:
+        at = ball.pos
+    else:
+        ab = ball.pos - prev
+        n2 = float(np.dot(ab, ab))
+        t = 0.0 if n2 < 1e-12 else min(1.0, max(0.0, float(np.dot(player.pos - prev, ab)) / n2))
+        at = prev + ab * t
+    for other in state.all_players():
+        if other is player:
+            continue
+        if _segment_gap(other.pos, player.pos, at) < BODY_RADIUS:
+            return True
+    return False
+
+
+def resolve_bodies(state: GameState) -> None:
+    """No two players overlap (FB_BODIES). Each pair closer than two body
+    radii is pushed apart, half each, and the speed at which they were closing
+    is shared between them -- equal masses meeting and moving on together
+    along the line between them. A few passes settle a crowd."""
+    if not kinematics.BODIES:
+        return
+    if _push.PUSH:
+        # Masses, bracing, the shoulder lean, pushed off the ball (push.py).
+        _push.resolve(state)
+        return
+    players = state.all_players()
+    pos = np.array([p.pos for p in players], dtype=float)
+    vel = np.array([p.velocity for p in players], dtype=float)
+    two_r = 2.0 * BODY_RADIUS
+    touched = False
+    for _ in range(BODY_PASSES):
+        gap = pos[:, None, :] - pos[None, :, :]
+        dist = np.hypot(gap[..., 0], gap[..., 1])
+        ii, jj = np.nonzero(np.triu(dist < two_r, k=1))
+        if ii.size == 0:
+            break
+        touched = True
+        for i, j in zip(ii.tolist(), jj.tolist()):
+            d = pos[i] - pos[j]
+            n = float(np.hypot(d[0], d[1]))
+            if n >= two_r:
+                continue            # already parted earlier in this pass
+            if n < 1e-9:            # on the same spot: part them along x, by id
+                u = np.array([1.0, 0.0]) if players[i].player_id < players[j].player_id else np.array([-1.0, 0.0])
+            else:
+                u = d / n
+            push = (two_r - n) / 2.0
+            pos[i] += u * push
+            pos[j] -= u * push
+            closing = float(np.dot(vel[i] - vel[j], u))
+            if closing < 0.0:
+                vel[i] -= u * (closing / 2.0)
+                vel[j] += u * (closing / 2.0)
+            kinematics.BODY_CONTACTS += 1
+    if touched:
+        for p, x, v in zip(players, pos, vel):
+            p.pos = x
+            p.velocity = v
 
 
 def _segment_gap(point: np.ndarray, a: np.ndarray, b: np.ndarray) -> float:
@@ -449,9 +703,15 @@ def _parry(state: GameState, keeper: Player, own_goal_x: float) -> None:
     """
     ball = state.ball
     away = 1.0 if own_goal_x < PITCH_LENGTH / 2.0 else -1.0
-    speed = float(np.linalg.norm(ball.velocity)) * GK_PARRY_RESTITUTION
-    angle = float(state.rng.uniform(-GK_PARRY_SPREAD, GK_PARRY_SPREAD))
-    ball.velocity = np.array([away * np.cos(angle), np.sin(angle)]) * speed
+    incoming = float(np.linalg.norm(ball.velocity))
+    speed = incoming * GK_PARRY_RESTITUTION
+    from . import dice2 as _dice2
+    if _dice2.ON:
+        # dice 2: he chooses where it goes, wide of the post on the side it came; the pace is a fixed share
+        ball.velocity = _dice2.parry_direction(state, keeper, own_goal_x, incoming) * speed
+    else:
+        angle = float(_luck.rng(state, "parry", keeper).uniform(-GK_PARRY_SPREAD, GK_PARRY_SPREAD))
+        ball.velocity = np.array([away * np.cos(angle), np.sin(angle)]) * speed
     ball.pos = keeper.pos + ball.velocity / max(speed, 1e-9) * 0.6
     ball.ground()
     ball.state = "in_pass"
@@ -460,6 +720,7 @@ def _parry(state: GameState, keeper: Player, own_goal_x: float) -> None:
     ball.last_passer_id = None
     ball.intended_receiver_id = None
     ball.offside_suspects = frozenset()
+    clear_restart_taker(ball)
     state.add_event("save", keeper.team_id, keeper.name, f"{keeper.name} saves")
 
 
@@ -537,9 +798,20 @@ def _offside_free_kick(state: GameState, offender: Player) -> None:
     defending_id = _other_team_id(state, offender.team_id)
     spot = offender.pos.copy()
     taker = _nearest_player(state, spot, defending_id)
+    if getattr(state, "rules_restart", False) and _restart_runs.RESTART_RUNS and taker is not None:
+        # rules_restart: set up on the run -- the taker goes to the ball, the opponents keep 9.15 m, and it is
+        # taken once none is inside and the preparation time is over (restart_runs)
+        ball.offside_suspects = frozenset()
+        _restart_runs.begin(state, "offside", defending_id, taker, spot)
+        state.restart_pause = 0
+        state.stats.side(state, offender.team_id).offsides += 1
+        state.stats.player(state, offender).offsides += 1
+        state.add_event("offside", offender.team_id, offender.name, f"{offender.name} is offside")
+        return
     if taker is not None:
         taker.pos = spot.copy()
     _give_possession(state, ball, taker)
+    mark_restart_taker(state, taker, "offside")
     ball.pos = spot.copy()
     ball.offside_suspects = frozenset()
     state.restart_pause = OFFSIDE_PAUSE_TICKS
@@ -555,10 +827,21 @@ def _throw_in(state: GameState, restart_pos: np.ndarray) -> None:
     """Give the throw-in to the nearest player of the team that did NOT last touch."""
     ball = state.ball
     throw_team_id = _other_team_id(state, ball.last_toucher_team_id)
+    if _restart_runs.RESTART_RUNS:
+        # Taken on the run (restart_runs): the nearest outfielder goes to the
+        # ball, everyone else to his place, and he throws once he has it.
+        player = _nearest_player(state, restart_pos, throw_team_id, outfield=True)
+        _restart_runs.begin(state, "throw_in", throw_team_id, player, restart_pos)
+        state.restart_pause = 0
+        state.stats.side(state, throw_team_id).throw_ins += 1
+        state.add_event("throw_in", throw_team_id, player.name,
+                        f"Throw-in to {state.get_team(throw_team_id).name}")
+        return
     player = _nearest_player(state, restart_pos, throw_team_id)
     if player is not None:
         player.pos = restart_pos.copy()
     _give_possession(state, ball, player)
+    mark_restart_taker(state, player, "throw_in")
     ball.pos = restart_pos.copy()
     # A pause but deliberately no reform: a throw-in restarts play from where it
     # stopped, so sending everyone home would look wrong.
@@ -598,6 +881,25 @@ def _goal_line_restart(state: GameState, left_line: bool, out_y: float) -> None:
         player = gk or _nearest_player(state, restart_pos, defending_team.team_id)
         restart_kind, restart_team_id = "goal_kick", defending_team.team_id
 
+    if restart_kind == "goal_kick" and _restart_runs.RESTART_RUNS and player is not None:
+        # Taken on the run (restart_runs): nobody is moved; the keeper goes to
+        # the ball and kicks once no opponent is left in his box.
+        _restart_runs.begin(state, "goal_kick", restart_team_id, player, restart_pos,
+                            goal_x=goal_x)
+        state.restart_pause = 0
+        state.stats.side(state, restart_team_id).goal_kicks += 1
+        state.add_event("goal_kick", restart_team_id, player.name,
+                        f"Goal kick to {state.get_team(restart_team_id).name}")
+        return
+    if (restart_kind == "corner" and getattr(state, "rules_restart", False) and _restart_runs.RESTART_RUNS
+            and player is not None):
+        # rules_restart: set up on the run like a free kick (the opponents keep 9.15 m from the ball)
+        _restart_runs.begin(state, "corner", restart_team_id, player, restart_pos)
+        state.restart_pause = 0
+        state.stats.side(state, restart_team_id).corners += 1
+        state.add_event("corner", restart_team_id, player.name,
+                        f"Corner to {state.get_team(restart_team_id).name}")
+        return
     if restart_kind == "goal_kick":
         # A goal kick is a genuine reset for BOTH sides. Restationing only the
         # defending team left the attackers wherever the move had stranded
@@ -609,6 +911,7 @@ def _goal_line_restart(state: GameState, left_line: bool, out_y: float) -> None:
     if player is not None:
         player.pos = restart_pos.copy()
     _give_possession(state, ball, player)
+    mark_restart_taker(state, player, restart_kind)
     ball.pos = restart_pos.copy()
     state.restart_pause = (
         GOAL_KICK_PAUSE_TICKS if restart_kind == "goal_kick" else CORNER_PAUSE_TICKS
@@ -634,6 +937,7 @@ def _goal_pause(state: GameState) -> None:
     state.dead_ball_motion = (ball.velocity.copy(), float(ball.height), float(ball.vz))
     ball.velocity = np.zeros(2)
     ball.state = "stationary"
+    clear_restart_taker(ball)
     state.kickoff_pending = True
     state.restart_pause = GOAL_PAUSE_TICKS
 
@@ -654,6 +958,7 @@ def _kickoff_restart(state: GameState) -> None:
     # wherever the previous move left them, which looks nothing like football.
     _restation_all(state)
     _give_possession(state, ball, player)
+    mark_restart_taker(state, player, "kickoff")
     if player:
         ball.pos = np.array([52.5, 34.0])
         player.pos = np.array([52.5, 34.0])
@@ -690,7 +995,8 @@ def _give_possession(state: GameState, ball: Ball, player: Player | None) -> Non
     player.first_touch_height = 0.0
 
 
-def _nearest_player(state: GameState, pos: np.ndarray, team_id: int | None) -> Player | None:
+def _nearest_player(state: GameState, pos: np.ndarray, team_id: int | None,
+                    outfield: bool = False) -> Player | None:
     candidates = (
         state.home_team.players if team_id == state.home_team.team_id
         else state.away_team.players if team_id == state.away_team.team_id
@@ -698,6 +1004,8 @@ def _nearest_player(state: GameState, pos: np.ndarray, team_id: int | None) -> P
     )
     best, best_d = None, float("inf")
     for p in candidates:
+        if outfield and p.position == "GK":
+            continue
         d = float(np.linalg.norm(p.pos - pos))
         if d < best_d:
             best, best_d = p, d
@@ -737,7 +1045,7 @@ def _other_team_id(state: GameState, team_id: int | None) -> int:
         # side. This fires at kick-off and after any untracked touch.
         return (
             state.home_team.team_id
-            if state.rng.random() < 0.5
+            if _luck.rng(state, "untracked_coin").random() < 0.5
             else state.away_team.team_id
         )
     if team_id == state.home_team.team_id:
@@ -755,6 +1063,10 @@ def _record_goal(state: GameState, conceding_goal_x: float) -> None:
     else:
         state.away_score += 1
     state.stats.side(state, scoring_team_id).goals += 1
+    _b = state.ball
+    if _b.shot_from_cross and _b.cross_team_id == scoring_team_id and state.tick - _b.cross_tick <= 240:
+        state.stats.side(state, scoring_team_id).cross_goals += 1
+    _b.shot_from_cross = False
 
     scorer = state.ball.last_toucher_team_id
     scorer_name = None

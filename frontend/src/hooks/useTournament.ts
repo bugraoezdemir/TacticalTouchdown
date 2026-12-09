@@ -8,6 +8,8 @@ export function useTournament() {
   const [tournament, setTournament] = useState<Tournament | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // The first look for a saved game is done: until then the browser game shows no start screen.
+  const [checked, setChecked] = useState(false);
 
   const call = useCallback(
     async (path: string, body?: unknown): Promise<Tournament | null> => {
@@ -59,7 +61,7 @@ export function useTournament() {
   refreshRef.current = refresh;
   // A season already under way: saved in the browser, or held by the server.
   useEffect(() => {
-    void engineLoaded.then(() => refreshRef.current());
+    void engineLoaded.then(() => refreshRef.current()).finally(() => setChecked(true));
   }, []);
   useEffect(() => {
     if (!running) return;
@@ -77,17 +79,47 @@ export function useTournament() {
     setError(null);
     setTournament(null);
   }, []);
+  /** The browser game (v0.1.0): a new Ladder or League game from the start minds, in place of the one kept. */
+  const newGame = useCallback(
+    (mode: "ladder" | "league", club: string) => call("new-game", { mode, club }),
+    [call],
+  );
   const startMatch = useCallback(() => call("start-match"), [call]);
   const finishMatch = useCallback(() => call("finish-match"), [call]);
   const advance = useCallback(() => call("advance"), [call]);
+  const nextSeason = useCallback(() => call("next-season"), [call]);
+  /** The transfer window's next day (task 6.18). The route answers with the market, so the season is read again. */
+  const nextDay = useCallback(async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      const res = await apiFetch("/tournament/transfers/next-day", {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+      if (!res.ok) {
+        const payload = await res.json().catch(() => null);
+        throw new Error(payload?.detail ?? `Request failed (${res.status})`);
+      }
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+    return refresh();
+  }, [refresh]);
   const setTeamTactics = useCallback(
-    (teamId: number, patch: Record<string, number | string>) =>
+    (teamId: number, patch: Record<string, unknown>) =>
       call("tactics", { team_id: teamId, ...patch }),
     [call],
   );
 
+  const setTeamStrategy = useCallback(
+    (teamId: number, weights: Record<string, number>) =>
+      call("strategy", { team_id: teamId, weights }),
+    [call],
+  );
+
   return {
-    tournament, busy, error,
-    create, clear, startMatch, finishMatch, advance, setTeamTactics, refresh,
+    tournament, busy, error, checked,
+    create, clear, newGame, startMatch, finishMatch, advance, nextSeason, nextDay, setTeamTactics, setTeamStrategy, refresh,
   };
 }

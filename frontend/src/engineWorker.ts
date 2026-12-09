@@ -23,7 +23,7 @@ export type SimReport =
 let notice = "";
 
 async function start() {
-  const py = await loadEngine(["numpy", "fastapi"]);
+  const py = await loadEngine(["numpy", "fastapi"], true);
   const browser = py.pyimport("app.browser");
   browser.install();
   try {
@@ -39,6 +39,11 @@ async function start() {
 const ready = start();
 const stats = { requests: 0, ms: 0 };
 
+/** The game's save, one per release line (scripts/pages.py sets it: "game-0.1" for every 0.1.x, "game-next" for the
+ *  preview). All versions share the site's storage, and 0.0.x saved its season under "tournament": kept apart, so a
+ *  build neither reads nor overwrites another line's game. */
+const SAVE_KEY: string = import.meta.env.VITE_SAVE_KEY || "game-0.1";
+
 function openSaves(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
     const request = indexedDB.open("football", 1);
@@ -51,7 +56,7 @@ function openSaves(): Promise<IDBDatabase> {
 async function readSave(): Promise<Uint8Array | undefined> {
   const db = await openSaves();
   return new Promise((resolve, reject) => {
-    const request = db.transaction("saves").objectStore("saves").get("tournament");
+    const request = db.transaction("saves").objectStore("saves").get(SAVE_KEY);
     request.onsuccess = () => resolve(request.result);
     request.onerror = () => reject(request.error);
   });
@@ -61,7 +66,7 @@ async function writeSave(data: Uint8Array): Promise<void> {
   const db = await openSaves();
   return new Promise((resolve, reject) => {
     const saves = db.transaction("saves", "readwrite").objectStore("saves");
-    const request = data.length > 0 ? saves.put(data, "tournament") : saves.delete("tournament");
+    const request = data.length > 0 ? saves.put(data, SAVE_KEY) : saves.delete(SAVE_KEY);
     request.onsuccess = () => resolve();
     request.onerror = () => reject(request.error);
   });

@@ -15,6 +15,7 @@ export interface PlayerDTO {
   tactical: string;
   pos: [number, number];
   velocity: [number, number];
+  facing?: [number, number] | null; // unit vector: where his body faces
   speed: number;
   strength: number;
   intelligence: number;
@@ -70,7 +71,20 @@ export interface TeamTacticsDTO {
   press_aggression: number;
   man_marking: number;
   wing_attacks: number;
+  defensive_depth: number;
+  offensive_depth: number;
   formation: string;
+  /** Slots the user has moved: [slot, x, y] in formation coordinates. */
+  custom_slots?: number[][];
+  custom_runs?: number[][];
+}
+
+/** What a side wears: "#rrggbb" colours; the trim shows as a ring ("plain"),
+ *  a band down the middle ("stripe") or half the shirt ("halves"). */
+export interface KitDTO {
+  shirt: string;
+  trim: string;
+  pattern: "plain" | "stripe" | "halves" | string;
 }
 
 export interface TeamDTO {
@@ -79,6 +93,7 @@ export interface TeamDTO {
   players: PlayerDTO[];
   direction: number;
   tactics: TeamTacticsDTO;
+  kit?: KitDTO;
 }
 
 /** Sliders are a relative bias, not a probability: they need not sum to
@@ -105,6 +120,8 @@ export interface TacticsUpdate {
   press_aggression?: number;
   man_marking?: number;
   wing_attacks?: number;
+  defensive_depth?: number;
+  offensive_depth?: number;
   formation?: string;
   players?: {
     player_id: number;
@@ -137,6 +154,15 @@ export const FORMATIONS = [
   "4-2-3-1",
   "3-5-2",
   "5-3-2",
+  "4-1-4-1",
+  "4-4-1-1",
+  "4-1-2-1-2",
+  "4-3-2-1",
+  "3-4-3",
+  "3-4-1-2",
+  "4-5-1",
+  "4-2-2-2",
+  "5-4-1",
 ] as const;
 
 export interface TeamStatsDTO {
@@ -152,6 +178,16 @@ export interface TeamStatsDTO {
   saves: number;
   crosses?: number;
   crosses_completed?: number;
+  /** The possession ticks by where the ball was, from this side's view. */
+  possession_own_half_ticks?: number;
+  possession_opp_half_ticks?: number;
+  possession_final_third_ticks?: number;
+  /** The other side's passes this side cut out. */
+  interceptions?: number;
+  /** By what happened to the shot: on target + blocked + off target = shots. */
+  shots_blocked?: number;
+  shots_off_target?: number;
+  offsides?: number;
 }
 
 export interface PlayerStatsDTO {
@@ -198,6 +234,7 @@ export interface GameStateDTO {
   home_score: number;
   away_score: number;
   restart_pause: number;
+  restart_setup?: string | null;
   events: MatchEventDTO[];
   stats: MatchStatsDTO;
   /** Every tick of a batched /tick request: [ball x, y, height, owner id (-1
@@ -235,6 +272,35 @@ export interface TournamentPlayerBias {
   bias_wing_attacks?: number | null;
 }
 
+/** One of a team's eleven as a match would field them. Attributes are 0-100;
+ *  x, y is the kick-off station in metres, attacking to the right. */
+export interface SquadPlayer {
+  slot: number;
+  position: string;
+  speed: number;
+  strength: number;
+  intelligence: number;
+  passing: number;
+  shooting: number;
+  dribbling: number;
+  goalkeeping: number;
+  x: number;
+  y: number;
+  /** Where the formation itself would put him, and whether he was moved. */
+  default_x?: number;
+  default_y?: number;
+  moved?: boolean;
+  /** His run arrow, metres from x, y (attacking right); absent = no arrow. */
+  run_dx?: number | null;
+  run_dy?: number | null;
+  /** Stored per-player slider overrides, by slider key (e.g. "shoot"). */
+  overrides: Record<string, number>;
+  /** Personal minds: his name, role and current rating (this season so far, else the last). */
+  name?: string;
+  role?: string;
+  rating?: number | null;
+}
+
 export interface TournamentTeam {
   team_id: number;
   name: string;
@@ -242,6 +308,18 @@ export interface TournamentTeam {
   preset_name: string;
   tactics: TeamTacticsDTO;
   player_biases: TournamentPlayerBias[];
+  kit: KitDTO;
+  /** 1 = League 1, the top. */
+  division: number;
+  /** The league of every season so far, current one last. */
+  division_history: number[];
+  /** Its frozen mind and its present tactics, in a few words and in full. */
+  mind_label?: string;
+  mind_how?: string;
+  tactics_label?: string;
+  tactics_how?: string;
+  /** The eleven, in formation slot order. */
+  squad?: SquadPlayer[];
 }
 
 export interface Fixture {
@@ -254,6 +332,7 @@ export interface Fixture {
   home_goals: number;
   away_goals: number;
   involves_user: boolean;
+  division: number;
   /** Present once played. Headless matches keep theirs here too — their
    *  GameState is gone, so this is the only surviving record. */
   stats: MatchStatsDTO | null;
@@ -292,7 +371,66 @@ export interface Tournament {
   finished: boolean;
   teams: TournamentTeam[];
   fixtures: Fixture[];
+  /** The user's league. */
   table: TableRow[];
   user_match_pending: boolean;
+  /** The user's league match is loaded and not over (task 6.20): the Match page adopts it. */
+  user_match_live?: boolean;
   sim_job: SimJob | null;
+  /** Personal minds: on in this league; every player's current rating by name. */
+  personal?: boolean;
+  /** The training ladder (FB_LADDER=1): learning minds; the table against the engine at /tournament/ladder. */
+  ladder?: boolean;
+  /** The ladder's judgement against the engine runs in this game (development games only, v0.1.0). */
+  yardstick?: boolean;
+  window_open?: boolean;
+  window_day?: number | null;
+  window_days?: number | null;
+  window_done?: boolean;
+  player_ratings?: Record<string, number>;
+  /** The ladder's strategy functions (2026-12-03): what each club is rewarded for besides the result. */
+  strategy?: Strategy | null;
+  season: number;
+  divisions: Division[];
+  /** Finished seasons, newest first. */
+  history: SeasonRecord[];
+}
+
+export interface Division {
+  division: number;
+  name: string;
+  table: TableRow[];
+}
+
+export interface SliderChange {
+  team_id: number;
+  name: string;
+  slider: string;
+  old: number;
+  new: number;
+  /** What was done to the side: "varied", "crossed with Rostock", ... */
+  kind?: string;
+}
+
+export interface SeasonRecord {
+  season: number;
+  divisions: Division[];
+  promoted: number[];
+  relegated: number[];
+  changes: SliderChange[];
+}
+
+/** The training ladder's strategy functions: weights per part, each club's own. */
+export interface Strategy {
+  /** False when this game learns from the result alone (the weights are kept but unused). */
+  enabled: boolean;
+  /** The strategy's weight beside the result's 1. */
+  share: number;
+  /** Part name -> what it measures. */
+  parts: Record<string, string>;
+  /** Preset name -> weights. */
+  presets: Record<string, Record<string, number>>;
+  max_weight: number;
+  /** Team id -> weights ({} = the result alone). */
+  clubs: Record<string, Record<string, number>>;
 }

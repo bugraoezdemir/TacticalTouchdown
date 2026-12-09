@@ -73,7 +73,7 @@ from ..constants import (
     LOFT_SPEED_MAX,
 )
 from .. import kinematics
-from ..ball_flight import chip_launch, drive_launch, loft_launch
+from ..ball_flight import air_eq, chip_launch, drive_launch, loft_launch
 from ..kinematics import reach_distance, reach_ticks
 from ..offside import is_offside_position
 from ..ball_physics import nominal_pass_speed, speed_for_arrival, travel_ticks, weighted_speed
@@ -81,6 +81,8 @@ from ..constants import LEAD_MAX_TICKS, LEAD_MIN_SPEED_SHARE, PITCH_LENGTH, PITC
 from ..geometry import normalize
 from ..models import GameState, Player
 from .control import comfortable_strike
+from . import runs as _runs
+from ..constants import CALL_ROUTE_MIN_M
 from .playmaking import find_signal_target
 
 from . import pace as _pace
@@ -90,6 +92,12 @@ ActionKind = Literal["shot", "pass", "dribble", "hold"]
 # A/B switch (on); 0 restores the race to his own touch that ignores how he is
 # moving when he plays it.
 OWN_MOMENTUM = os.environ.get("FB_OWN_MOMENTUM", "1") != "0"
+# A/B switch (on): a carry touch costs the time he needs to get to it from how
+# he is moving (_touch_late). The user, 2026-11-15: a receiver "controls the
+# ball by turning it into ... space which he cannot go because of his
+# momentum". The race against opponents knew his momentum; with nobody near
+# a touch against his own run was free. 0 restores that.
+TOUCH_TIME = os.environ.get("FB_TOUCH_TIME", "1") != "0"
 # A/B switch (on); 0 restores shots along the ground only.
 LOFTED_SHOTS = os.environ.get("FB_LOFTED_SHOTS", "1") != "0"
 # A/B switch (on); 0 restores shots that fly straight.
@@ -128,24 +136,61 @@ class Candidate:
     # The lane's survival, when it was worked out for many passes at once
     # (on_ball_decision); None and the scorer works it out itself.
     lane: float | None = None
+    # A ball in the air: the survival of a ground ball along the same route
+    # (on_ball._ground_lane), so the Lofted slider acts only as far as the
+    # ground route is blocked. None and the scorer works it out itself.
+    ground_lane: float | None = None
     # The reception race's result, when already known; None and the scorer
     # runs it. on_ball._best_pruned sets 1.0 to score an upper bound.
     reception: float | None = None
+    # The new pass decision (GameState.pass_race): the one race's result (on_ball._pass_race), worked out once.
+    race_info: dict | None = None
     # A paced dribble (decisions.pace): its band ("walk", "run", "sprint"),
     # its pace as a share of his top pace with the ball, and P(he wins the
     # race to his own ball) from the touch solver. None / 0 otherwise.
     pace: str | None = None
     pace_share: float = 0.0
     race: float | None = None
+    # Ticks beyond the touch's own cadence that he needs to reach his ball,
+    # from how he is moving (_touch_late); 0 for a touch his run allows.
+    late: float = 0.0
+    # A fast ball taken on with one touch: its chance of coming off
+    # (control.touch_probability); None for any other option.
+    touch_p: float | None = None
+    # Ticks he must turn before he can strike it (kinematics.FACING): the
+    # pass or shot leaves that much later. 0 inside his kick cone.
+    turn: float = 0.0
     # The pass-kind tilts in its C (Lofted, Direct, Pass range), and its
     # utility without them (on_ball.PASS_STAGES).
     flavour: float = 1.0
     plain: float = 0.0
+    # A clipped through ball (_clipped_runway): lands short of `target` and
+    # bounces on to him, so it reaches him off the bounce (on_ball._receivable_pace).
+    clip: bool = False
+    # Learning (learning.py): the situation cell when this is a through ball
+    # by a player who learns, the engine's own P and V before his corrections,
+    # and the failure cost he has learned to expect.
+    learn_cell: str | None = None
+    raw_p: float = 0.0
+    raw_v: float = 0.0
+    learn_cost: float = 0.0
+    learn_through: bool = False       # beyond the last line (on_ball._through_ball)
     # Filled in by the scorer.
     p: float = 0.0
     v: float = 0.0
     context: float = 1.0
     utility: float = 0.0
+    # The net value map (value_map.NET_MODE): what it is worth if it FAILS;
+    # `v` is then the gain if it comes off over that (on_ball._net_values).
+    v_fail: float = 0.0
+    # FB_SOFT_CARRIER: this option's own Gumbel number for the decision (soft.carrier_extra), drawn once.
+    soft_g: float | None = None
+
+
+def pass_race_on(state: GameState, team_id: int) -> bool:
+    """Does this side decide its passes by the new pass decision (GameState.pass_race)? Every side does when it is
+    on, except the one that plays the old decision (GameState.pass_race_old_team, the yardstick of 2026-12-06)."""
+    return bool(getattr(state, "pass_race", False)) and team_id != getattr(state, "pass_race_old_team", 0)
 
 
 def build_candidates(player: Player, state: GameState) -> list[Candidate]:
@@ -159,10 +204,14 @@ def build_candidates(player: Player, state: GameState) -> list[Candidate]:
     out: list[Candidate] = []
 
     # ── Shots: both corners plus the centre of the goal ──────────────────────
+    from .control import strike_speed
+
     for y in (GOAL_TOP_Y + 0.5, GOAL_CENTER_Y, GOAL_BOTTOM_Y - 0.5):
+        aim = np.array([attacking_goal_x, y])
         out.append(Candidate(
-            kind="shot", target=np.array([attacking_goal_x, y]),
-            speed=SHOT_SPEED, friction=SHOT_FRICTION_COEFF,
+            kind="shot", target=aim,
+            # First time, the incoming ball adds or takes pace (control.strike_speed).
+            speed=strike_speed(player, aim - player.pos, SHOT_SPEED), friction=SHOT_FRICTION_COEFF,
         ))
         if LOFTED_SHOTS and player.position != "GK":
             out.extend(_lofted_shots(player, np.array([attacking_goal_x, y]), corner=y != GOAL_CENTER_Y))
@@ -173,9 +222,10 @@ def build_candidates(player: Player, state: GameState) -> list[Candidate]:
         # (on_ball._on_target) he picks his own margin for his skill and
         # the distance.
         for y in (GOAL_TOP_Y + SHOT_AIM_INSIDE_M, GOAL_BOTTOM_Y - SHOT_AIM_INSIDE_M):
+            aim = np.array([attacking_goal_x, y])
             out.append(Candidate(
-                kind="shot", target=np.array([attacking_goal_x, y]),
-                speed=SHOT_SPEED, friction=SHOT_FRICTION_COEFF,
+                kind="shot", target=aim,
+                speed=strike_speed(player, aim - player.pos, SHOT_SPEED), friction=SHOT_FRICTION_COEFF,
             ))
             # In the air too: aimed only 0.5 m inside a post, 31-45% of bent
             # shots went out, and the plan knew it (on_ball._on_frame).
@@ -219,8 +269,14 @@ def build_candidates(player: Player, state: GameState) -> list[Candidate]:
         # reception race in the scorer can, so let it pick the pace -- softer
         # when an opponent waits behind him, firmer when one closes the lane.
         # Plus the judged pace: as firm as he can still take cleanly.
-        base = _weight_for_lane(player.pos, mate.pos, mate, opponents)
-        strikes = [base * f for f in PASS_PACE_FACTORS]
+        if pass_race_on(state, player.team_id):
+            # The new pass decision (GameState.pass_race): pace and spot searched together -- every pace of the
+            # range, each with its own spot on his run (_lead_point), and the race scores each pair.
+            from ..constants import PASS_RACE_PACES
+            strikes = list(PASS_RACE_PACES)
+        else:
+            base = _weight_for_lane(player.pos, mate.pos, mate, opponents)
+            strikes = [base * f for f in PASS_PACE_FACTORS]
         strikes.append(comfortable_strike(dist, mate, BALL_FRICTION_COEFF))
         paces = {round(min(PASS_SPEED_MAX, max(PASS_SPEED_MIN, s)), 4) for s in strikes}
         for pace in sorted(paces):
@@ -246,16 +302,52 @@ def build_candidates(player: Player, state: GameState) -> list[Candidate]:
         # target was still 5-16 m away from -- they were the single biggest
         # source of passes handed straight to the opposition.
         mate_speed = float(np.linalg.norm(mate.velocity))
-        if mate_speed > 1e-9:
-            for lead_dist in _runway_leads(player, mate, mate_speed):
-                lead = mate.pos + normalize(mate.velocity) * lead_dist
+        # A runner calling for the ball (decisions/runs.py) has said where he
+        # is going: lead him along that route, not along wherever his velocity
+        # points this tick -- early in a run, still turning and speeding up, it
+        # points somewhere else. Offered even from a standing start: he has
+        # called, he is about to go.
+        route = None
+        spot = _runs.calling_spot(mate, state)
+        if spot is not None and mate.attack_call.behind is not None:
+            # A run in behind (runs._judge): he is led toward the space beyond the line, also while he waits on it.
+            route = normalize(mate.attack_call.behind - mate.pos)
+        elif spot is not None and float(np.linalg.norm(spot - mate.pos)) >= CALL_ROUTE_MIN_M:
+            route = normalize(spot - mate.pos)
+        if mate_speed > 1e-9 or route is not None:
+            run_dir = route if route is not None else normalize(mate.velocity)
+            leads = _runway_leads(player, mate, mate_speed, run_dir)
+            # Lofted balls with landing points of their own, further on than a ball along the ground can go
+            # (mind: loft_deeper, 0 in the engine): dropped behind the line into his run.
+            deeper = _mind.cur.RUNWAY_LOFT_DEEPER
+            if deeper > 0.0 and leads:
+                for share in (0.5, 1.0):
+                    lead = mate.pos + run_dir * (max(leads) * (1.0 + deeper * share))
+                    if not (1.0 <= float(lead[0]) <= PITCH_LENGTH - 1.0 and 1.0 <= float(lead[1]) <= PITCH_WIDTH - 1.0):
+                        continue
+                    lofted = _lofted_runway(player.pos, lead, mate)
+                    if lofted is not None:
+                        out.append(Candidate(
+                            kind="pass", target=lead, speed=lofted[0],
+                            friction=BALL_FRICTION_COEFF, recipient_id=mate.player_id,
+                            is_runway=True, vz=lofted[1],
+                        ))
+            for lead_dist in leads:
+                lead = mate.pos + run_dir * lead_dist
                 lead_dist_from_passer = float(np.linalg.norm(lead - player.pos))
-                out.append(Candidate(
-                    kind="pass", target=lead,
-                    speed=_runway_weight(player.pos, lead, mate),
-                    friction=BALL_FRICTION_COEFF, recipient_id=mate.player_id,
-                    is_runway=True,
-                ))
+                if pass_race_on(state, player.team_id):
+                    # The new pass decision: the ball's arrival searched over shares of his own time to the spot.
+                    from ..constants import PASS_RACE_RUNWAY_MARGINS
+                    paces = sorted({round(_runway_weight(player.pos, lead, mate, _mind.cur, margin=mg), 6)
+                                    for mg in PASS_RACE_RUNWAY_MARGINS})
+                else:
+                    paces = [_runway_weight(player.pos, lead, mate, _mind.cur)]
+                for pace in paces:
+                    out.append(Candidate(
+                        kind="pass", target=lead, speed=pace,
+                        friction=BALL_FRICTION_COEFF, recipient_id=mate.player_id,
+                        is_runway=True,
+                    ))
                 # ...or over the top: dropped onto the spot as he arrives.
                 lofted = _lofted_runway(player.pos, lead, mate)
                 if lofted is not None:
@@ -263,6 +355,14 @@ def build_candidates(player: Player, state: GameState) -> list[Candidate]:
                         kind="pass", target=lead, speed=lofted[0],
                         friction=BALL_FRICTION_COEFF, recipient_id=mate.player_id,
                         is_runway=True, vz=lofted[1],
+                    ))
+                # ...or clipped low over the line, bouncing on into his run.
+                clip = _clipped_runway(player.pos, lead, mate) if CLIP_RUNWAY else None
+                if clip is not None:
+                    out.append(Candidate(
+                        kind="pass", target=lead, speed=clip[0],
+                        friction=BALL_FRICTION_COEFF, recipient_id=mate.player_id,
+                        is_runway=True, vz=clip[1], clip=True,
                     ))
 
     out.extend(_crosses(player, state, team))
@@ -282,6 +382,7 @@ def build_candidates(player: Player, state: GameState) -> list[Candidate]:
                     speed=speed_for_arrival(DRIBBLE_FRICTION_COEFF, roll, ticks) if roll > 1e-6 else 0.0,
                     friction=DRIBBLE_FRICTION_COEFF,
                     pace=band, pace_share=share, race=p_win,
+                    late=_touch_late(player, touch, target),
                 ))
         for band, target, share, p_win in _paced_slow(player, opponents):
             touch = float(np.linalg.norm(target - player.pos))
@@ -317,7 +418,8 @@ def build_candidates(player: Player, state: GameState) -> list[Candidate]:
             ))
 
     # ── Called run: pick the best spot, then send people to it ───────────────
-    called = find_signal_target(player, state)
+    # Off under runner calls: the runners pick their own spots now.
+    called = None if _runs.RUNNER_CALLS else find_signal_target(player, state)
     if called is not None:
         spot, runners = called
         # The summoned runner is the one who has to reach it, so the overrun is
@@ -417,18 +519,32 @@ def _lead_point(passer_pos: np.ndarray, mate: Player, speed: float) -> np.ndarra
     return point
 
 
-def _lofted_lead(passer_pos: np.ndarray, mate: Player, angle: float):
-    """(spot, launch) for a lofted ball dropped where his run takes him."""
+def _lofted_lead(passer_pos: np.ndarray, mate: Player, angle: float, height: float | None = None):
+    """(spot, launch) for a lofted ball dropped where his run takes him (or,
+    with `height`, there at that height on its way down: head_launch)."""
+    launch_of = loft_launch if height is None else (lambda d, a: head_launch(d, a, height))
     spot = mate.pos.copy()
-    launch = loft_launch(float(np.linalg.norm(spot - passer_pos)), angle)
+    launch = launch_of(float(np.linalg.norm(spot - passer_pos)), angle)
     if launch is None or not _moving(mate):
         return spot, launch
     for _ in range(3):
         spot = _on_pitch(mate.pos + mate.velocity * min(launch[2], LEAD_MAX_TICKS))
-        launch = loft_launch(float(np.linalg.norm(spot - passer_pos)), angle)
+        launch = launch_of(float(np.linalg.norm(spot - passer_pos)), angle)
         if launch is None:
             return spot, None
     return spot, launch
+
+
+def head_launch(dist: float, angle: float, height: float):
+    """(horizontal pace, vz0, ticks) for a ball struck up at `angle` that is
+    `height` high, coming down, when it has gone `dist` (ball_flight.chip_launch,
+    no harder than LOFT_SPEED_MAX); None if it would still be rising there."""
+    from ..constants import BALL_GRAVITY
+
+    launch = chip_launch(dist, height, angle, LOFT_SPEED_MAX)
+    if launch is None or launch[1] - BALL_GRAVITY * launch[2] >= 0.0:
+        return None
+    return launch
 
 
 def _on_pitch(point: np.ndarray) -> np.ndarray:
@@ -443,7 +559,8 @@ def _ticks_to(player: Player, point: np.ndarray, reach: float = 0.0) -> float:
     the old straight line at top speed.
     """
     if kinematics.INERTIA:
-        return float(reach_ticks(player.pos, player.velocity, player.speed, point, reach))
+        return float(reach_ticks(player.pos, player.velocity, player.speed, point, reach,
+                                 facing=kinematics.face_of(player)))
     run = max(0.0, float(np.linalg.norm(point - player.pos)) - reach)
     return run / max(player.speed, 1e-9)
 
@@ -572,6 +689,25 @@ def _on_pitch_mask(spots: np.ndarray) -> np.ndarray:
             & (spots[:, 1] >= TOUCHLINE_MARGIN) & (spots[:, 1] <= PITCH_WIDTH - TOUCHLINE_MARGIN))
 
 
+def _touch_late(player: Player, length: float, spot: np.ndarray) -> float:
+    """Ticks his own momentum costs him on the way to a touch of `length` at
+    `spot`: the time he needs from how he is moving and facing now, over the
+    time the same touch would take him from a standstill, facing it. 0 along
+    his run (and from a standstill); a second or more for a touch back the
+    way he came at speed, because he has to stop and turn first."""
+    from .control import touch_side
+    if not (TOUCH_TIME and kinematics.INERTIA) or length <= 1e-9 or not touch_side(player.team_id):
+        return 0.0
+    reach = OUTFIELD_CONTROL_RADIUS
+    top = dribble_top_speed(player)
+    way = (spot - player.pos) / length
+    still = float(reach_ticks(player.pos, np.zeros(2), top, spot, reach,
+                              facing=None if kinematics.face_of(player) is None else way))
+    real = float(reach_ticks(player.pos, player.velocity, top, spot, reach,
+                             facing=kinematics.face_of(player)))
+    return max(0.0, real - still)
+
+
 def _touch_race(player: Player, lengths: np.ndarray, spots: np.ndarray,
                 opponents: "list[Player]") -> np.ndarray:
     """P(he gets to his own ball first), per touch length.
@@ -586,13 +722,16 @@ def _touch_race(player: Player, lengths: np.ndarray, spots: np.ndarray,
         t_me = np.maximum(t_me, reach_ticks(
             player.pos[None, None, :], player.velocity[None, None, :],
             np.array([[dribble_top_speed(player)]]), spots[:, None, :], reach,
+            facing=None if (f := kinematics.face_of(player)) is None else f[None, None, :],
         )[:, 0])
     outfield = [o for o in opponents if o.speed > 1e-9]
     if outfield:
         P = np.array([o.pos for o in outfield]); S = np.array([o.speed for o in outfield])
         if kinematics.INERTIA:
             V = np.array([o.velocity for o in outfield])
-            t_opp = reach_ticks(P[None, :, :], V[None, :, :], S[None, :], spots[:, None, :])
+            F = kinematics.faces_of(outfield)
+            t_opp = reach_ticks(P[None, :, :], V[None, :, :], S[None, :], spots[:, None, :],
+                                facing=None if F is None else F[None, :, :])
         else:
             gap = np.hypot(spots[:, None, 0] - P[None, :, 0], spots[:, None, 1] - P[None, :, 1])
             t_opp = gap / S[None, :] + REACTION_TICKS * np.minimum(1.0, gap / REACTION_RAMP_DISTANCE)
@@ -601,7 +740,12 @@ def _touch_race(player: Player, lengths: np.ndarray, spots: np.ndarray,
     return np.ones(len(lengths))
 
 
-def _runway_leads(passer: Player, mate: Player, mate_speed: float) -> list[float]:
+# The through-ball lead search in Rust (fb_core runway_leads, 2026-11-17, speed). FB_RUNWAY_RUST=0: Python.
+RUNWAY_RUST = os.environ.get("FB_RUNWAY_RUST", "1") != "0"
+
+
+def _runway_leads(passer: Player, mate: Player, mate_speed: float,
+                  run_dir: np.ndarray | None = None) -> list[float]:
     """Lead distances that put the receiver on the ball as it arrives.
 
     The lead is SOLVED for, not chosen from fixed options. Offering a constant
@@ -617,9 +761,26 @@ def _runway_leads(passer: Player, mate: Player, mate_speed: float) -> list[float
     """
     from ..ball_physics import travel_ticks
 
-    run_dir = normalize(mate.velocity)
+    if run_dir is None:
+        run_dir = normalize(mate.velocity)
     if float(np.linalg.norm(run_dir)) < 1e-9:
         return []
+    # How long a lead he considers and how late the runner may be: the passer's
+    # own (mind: lead_length, lead_late; the engine's 25 m and 8 ticks at 1.0).
+    max_lead, late_tolerance = _mind.cur.RUNWAY_MAX_LEAD, _mind.cur.RUNWAY_LATE_TOLERANCE
+    if (RUNWAY_RUST and kinematics.INERTIA and kinematics.GRIP and kinematics._rust is not None
+            and hasattr(kinematics._rust, "runway_leads")):
+        # The whole search in one Rust call (fb_core runway_leads): the same sums, bit for bit.
+        if not kinematics._grip_flat:
+            kinematics.grip_table()
+        f = kinematics.face_of(mate)
+        return list(kinematics._rust.runway_leads(
+            (float(passer.pos[0]), float(passer.pos[1])),
+            [float(mate.pos[0]), float(mate.pos[1]), float(mate.velocity[0]), float(mate.velocity[1]),
+             float(mate.speed)],
+            None if f is None else (float(f[0]), float(f[1])),
+            (float(run_dir[0]), float(run_dir[1])), float(BALL_FRICTION_COEFF), float(max_lead),
+            float(RUNWAY_MIN_LEAD), float(late_tolerance), True))
 
     def mismatch(lead: float) -> float:
         """Receiver arrival minus ball arrival, in ticks."""
@@ -635,7 +796,7 @@ def _runway_leads(passer: Player, mate: Player, mate_speed: float) -> list[float
 
     # The runner is behind at lead 0 (the ball still has to get there) and
     # ahead at a long lead, so the crossing is bracketed. Bisect for it.
-    lo, hi = 0.0, RUNWAY_MAX_LEAD
+    lo, hi = 0.0, max_lead
     if mismatch(hi) < 0.0:
         matched = hi          # even the longest lead leaves him chasing
     else:
@@ -663,7 +824,7 @@ def _runway_leads(passer: Player, mate: Player, mate_speed: float) -> list[float
         # Reject only what he cannot reach in time. Arriving early is no longer
         # free either: a shorter lead than `matched` means waiting, and the
         # scorer sees the extra exposure as a worse lane.
-        if m != float("inf") and m <= RUNWAY_LATE_TOLERANCE:
+        if m != float("inf") and m <= late_tolerance:
             leads.append(lead)
     return leads
 
@@ -687,8 +848,11 @@ def _runway_weight(
     origin: np.ndarray,
     lead: np.ndarray,
     mate: Player,
+    mind=None,
+    margin: float | None = None,
 ) -> float:
-    """Speed for a ball played into space ahead of a runner.
+    """Speed for a ball played into space ahead of a runner. `margin`: the share of his time to the spot the ball
+    takes, given (the new pass decision's search, GameState.pass_race) in place of the along / across rule below.
 
     A runway target is EMPTY GROUND, so the only thing that matters is that the
     ball and the runner get there together. _weight_for_lane cannot do this: it
@@ -716,7 +880,12 @@ def _runway_weight(
     if run_dist > 1e-6 and ball_dist > 1e-6:
         cos_a = float(np.dot(lead - mate.pos, lead - origin)) / (run_dist * ball_dist)
         cross = math.sqrt(max(0.0, 1.0 - cos_a * cos_a))
-    margin = RUNWAY_ARRIVE_MARGIN + (RUNWAY_CROSS_MARGIN - RUNWAY_ARRIVE_MARGIN) * cross
+    # `mind`: the passer's own margins for a ball into a run (ball_ahead,
+    # ball_across); a cross keeps the engine's (its pace is the crossing genes').
+    along = RUNWAY_ARRIVE_MARGIN if mind is None else mind.RUNWAY_ARRIVE_MARGIN
+    across = RUNWAY_CROSS_MARGIN if mind is None else mind.RUNWAY_CROSS_MARGIN
+    if margin is None:
+        margin = along + (across - along) * cross
     ticks = max(1.0, t_mate * margin)
     return min(
         PASS_SPEED_MAX,
@@ -724,10 +893,25 @@ def _runway_weight(
     )
 
 
+from . import mind as _mind
+
+
 def _in_cross_zone(player: Player, team) -> bool:
-    """On the flank in the final third (CROSS_FROM, CROSS_WIDE)."""
+    """On the flank in the final third (CROSS_FROM as his mind has it, CROSS_WIDE)."""
     up = float(player.pos[0]) if team.direction == 1 else PITCH_LENGTH - float(player.pos[0])
-    return up >= CROSS_FROM and abs(float(player.pos[1]) - PITCH_WIDTH / 2.0) >= CROSS_WIDE
+    return up >= _mind.of(team, player).CROSS_FROM and abs(float(player.pos[1]) - PITCH_WIDTH / 2.0) >= CROSS_WIDE
+
+
+def _cross_lofts(player: Player, team) -> tuple:
+    """The lofts he weighs for a cross, in degrees: from the whipped to the
+    floated one of his mind, CROSS_LOFTS of them (the engine: just those two)."""
+    m = _mind.of(team, player)
+    low, high, n = m.CROSS_WHIP_DEG, m.CROSS_FLOAT_DEG, m.CROSS_LOFTS
+    if n == 2:
+        return (low, high)
+    if n <= 1:
+        return ((low + high) / 2.0,)
+    return tuple(low + (high - low) * k / (n - 1) for k in range(n))
 
 
 # A/B switch (on); 0 scores a ball from the flank into the box as an ordinary
@@ -778,12 +962,22 @@ def _crosses(player: Player, state: GameState, team) -> list[Candidate]:
         for pace in {_runway_weight(player.pos, spot, mate), PASS_SPEED_MAX}:
             out.append(Candidate(speed=pace, **common))
         lofts = [_lofted_runway(player.pos, spot, mate)]
-        for angle in (CROSS_WHIP_DEG, CROSS_FLOAT_DEG):
+        for angle in _cross_lofts(player, team):
             launch = loft_launch(dist, angle)
             lofts.append(launch[:2] if launch is not None else None)
         for loft in lofts:
             if loft is not None:
                 out.append(Candidate(speed=loft[0], vz=loft[1], **common))
+        if getattr(state, "aerial", False):
+            # ...and to his head at the spot (CROSS_HEAD_HEIGHT): timed to his run, and at each loft.
+            from ..constants import CROSS_HEAD_HEIGHT
+            launch = _lofted_runway(player.pos, spot, mate, CROSS_HEAD_HEIGHT)
+            if launch is not None:
+                out.append(Candidate(speed=launch[0], vz=launch[1], **common))
+            for angle in _cross_lofts(player, team):
+                launch = head_launch(dist, angle, CROSS_HEAD_HEIGHT)
+                if launch is not None:
+                    out.append(Candidate(speed=launch[0], vz=launch[1], **common))
     if kinematics.GRIP and CROSS_REASONING:
         out.extend(_crosses_to_players(player, state, team, set(roles)))
     return out
@@ -814,10 +1008,17 @@ def _crosses_to_players(player: Player, state: GameState, team, taken: set) -> l
                       recipient_id=mate.player_id, is_cross=True)
         if float(np.linalg.norm(ground_spot - player.pos)) >= MIN_PASS_DIST:
             out.append(Candidate(target=ground_spot, speed=PASS_SPEED_MAX, **common))
-        for angle in (CROSS_WHIP_DEG, CROSS_FLOAT_DEG):
+        for angle in _cross_lofts(player, team):
             spot, launch = _lofted_lead(player.pos, mate, angle)
             if launch is not None and _in_their_box(spot, team):
                 out.append(Candidate(target=spot, speed=launch[0], vz=launch[1], **common))
+        if getattr(state, "aerial", False):
+            # ...and to his head where his run takes him (CROSS_HEAD_HEIGHT).
+            from ..constants import CROSS_HEAD_HEIGHT
+            for angle in _cross_lofts(player, team):
+                spot, launch = _lofted_lead(player.pos, mate, angle, CROSS_HEAD_HEIGHT)
+                if launch is not None and _in_their_box(spot, team):
+                    out.append(Candidate(target=spot, speed=launch[0], vz=launch[1], **common))
     return out
 
 
@@ -825,13 +1026,15 @@ def _lofted_runway(
     origin: np.ndarray,
     lead: np.ndarray,
     mate: Player,
+    height: float = 0.0,
 ) -> tuple[float, float] | None:
     """(horizontal pace, vz0) for a ball dropped onto `lead` as the runner arrives.
 
     The flight time IS his run time, so the trajectory follows from it: vz0 =
     g*(T+1)/2 lands it after T ticks, at dist/T along the ground. None when
     that is too flat to clear anyone, too steep to be a pass, or too hard to
-    strike -- the ground ball covers those.
+    strike -- the ground ball covers those. With `height` (a cross to his
+    head, GameState.aerial): there at that height, coming down, as he arrives.
     """
     dist = float(np.linalg.norm(lead - origin))
     if dist < LOFT_MIN_DIST:
@@ -839,12 +1042,63 @@ def _lofted_runway(
     T = _ticks_to(mate, lead)
     if not np.isfinite(T) or T < 1.0:
         return None
-    vh = dist / T
+    vh = air_eq(dist) / T     # in T ticks against the air (ball_flight.AIR_DRAG)
     vz0 = BALL_GRAVITY * (T + 1.0) / 2.0
+    if height > 0.0:
+        vz0 = (height + BALL_GRAVITY * T * (T + 1.0) / 2.0) / T
+        if vz0 - BALL_GRAVITY * T >= 0.0:
+            return None          # still rising when it gets to him
     angle = math.degrees(math.atan2(vz0, vh))
     if angle < LOFT_RUNWAY_MIN_DEG or angle > LOFT_RUNWAY_MAX_DEG:
         return None
     if math.hypot(vh, vz0) > LOFT_SPEED_MAX:
+        return None
+    return vh, vz0
+
+
+# The clipped through ball (FB_CLIP_RUNWAY); off: only the ball dropped onto
+# the spot as he arrives (_lofted_runway).
+CLIP_RUNWAY = __import__("os").environ.get("FB_CLIP_RUNWAY", "1") != "0"
+
+
+def _clipped_runway(origin: np.ndarray, lead: np.ndarray, mate: Player) -> tuple[float, float] | None:
+    """(horizontal pace, vz0) for a low ball over the line into his run: it
+    peaks CLIP_PEAK_MIN_M..CLIP_PEAK_MAX_M up, lands short of `lead` and its
+    bounce (BOUNCE_KEEP of its pace) carries it on to `lead` as he gets there.
+
+    The ball dropped onto the spot (_lofted_runway) has to hang as long as his
+    run takes: median 4.8 m, up to 11 m high, and it was played once in 4406
+    offers. This one flies as low as clears a head, so it is short in the air
+    and slow enough to bring down; it lands earlier and the bounce does the
+    rest. None when his run is too short for even the lowest clip, or it
+    would need more than LOFT_SPEED_MAX."""
+    from ..ball_flight import air_eq, air_pace
+    from ..constants import (
+        BOUNCE_KEEP, CLIP_LAND_MIN_SHARE, CLIP_PACE_MAX, CLIP_PEAK_MAX_M, CLIP_PEAK_MIN_M, CLIP_ROLL_TICKS,
+    )
+
+    dist = float(np.linalg.norm(lead - origin))
+    if dist < LOFT_MIN_DIST:
+        return None
+    t_run = _ticks_to(mate, lead)
+    if not np.isfinite(t_run):
+        return None
+    # Launched at vz0 = g (T + 1) / 2 it lands after T ticks and peaks at
+    # about g (T + 1)^2 / 8: the flight for a peak h is sqrt(8 h / g) - 1.
+    def flight(h: float) -> float:
+        return math.sqrt(8.0 * h / BALL_GRAVITY) - 1.0
+
+    T = min(t_run - CLIP_ROLL_TICKS, flight(CLIP_PEAK_MAX_M))
+    if T < flight(CLIP_PEAK_MIN_M):
+        return None
+    vz0 = BALL_GRAVITY * (T + 1.0) / 2.0
+    rest = t_run - T
+    land = dist
+    for _ in range(4):
+        vh = air_eq(land) / T
+        land = max(CLIP_LAND_MIN_SHARE * dist, dist - air_pace(vh, T) * BOUNCE_KEEP * rest)
+    vh = air_eq(land) / T
+    if vh > CLIP_PACE_MAX or math.hypot(vh, vz0) > LOFT_SPEED_MAX:
         return None
     return vh, vz0
 

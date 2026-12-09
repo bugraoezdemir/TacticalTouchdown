@@ -1,8 +1,10 @@
 """Gather what the browser build needs into frontend/public/engine: Pyodide, the
-packages the engine imports, the fb_core wheel, the engine's source and the grip
-table. Run with the backend venv, from anywhere. Downloads are cached there and
-checked against Pyodide's lock file. The wheel comes from
-backend/fb_core/build_pyodide.sh, copied to backend/fb_core/dist_pyodide.
+packages the engine imports, the two Rust wheels (fb_core and, since v0.1.0, the
+engine fb_engine), the game's source with its data (the start minds among it) and
+the grip table. Run with the backend venv, from anywhere. Downloads are cached
+there and checked against Pyodide's lock file. The wheels come from
+backend/fb_core/build_pyodide.sh (the same for fb_engine), copied to each crate's
+dist_pyodide folder.
 """
 import hashlib
 import json
@@ -45,27 +47,58 @@ def packages(lock: dict) -> dict:
     return seen
 
 
+# The game's source and the data it reads (models and tables, .json). The start minds (task 6.8) are files of their
+# own, which only the engine worker loads (a sim worker never makes a game).
+SOURCE = (".py", ".json")
+
+
 def engine_source() -> None:
-    with zipfile.ZipFile(OUT / "app.zip", "w", zipfile.ZIP_DEFLATED) as z:
+    with zipfile.ZipFile(OUT / "app.zip", "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
         for folder, dirs, files in os.walk(BACKEND / "app"):
             dirs[:] = [d for d in dirs if d != "__pycache__"]
             for name in files:
-                if name.endswith(".py"):
+                if name.endswith(SOURCE):
                     path = Path(folder) / name
                     z.write(path, path.relative_to(BACKEND))
 
 
+def start_minds() -> list[str]:
+    """The start minds gzipped (half the size; app/ladder/startminds.load reads <mode>.pkl.gz)."""
+    import gzip
+
+    for old in OUT.glob("start_*"):
+        old.unlink()
+    names = []
+    for path in sorted((BACKEND / "app" / "ladder" / "start").glob("*.pkl")):
+        name = path.name + ".gz"
+        (OUT / f"start_{name}").write_bytes(gzip.compress(path.read_bytes(), 9, mtime=0))
+        names.append(name)
+    return names
+
+
 def grip_table() -> str:
     """The grip table, ready made: building it in the browser would take far
-    longer than downloading it. Returns the name kinematics looks for."""
-    os.environ.update(FB_INERTIA="1", FB_GRIP="1", FB_RUST="0")
-    sys.path.insert(0, str(BACKEND))
-    from app.engine import kinematics
+    longer than downloading it. Built as the game builds it (its defaults, then
+    the arena's setup, so the H2 settings), in a separate process so this one's
+    settings stay clean. Returns the name kinematics looks for."""
+    import subprocess
 
-    kinematics.grip_table()
-    path = Path(kinematics._table_path())
+    code = ("import app; from app.ladder import arena as A; A.setup(); "
+            "from app.engine import kinematics; kinematics.grip_table(); print(kinematics._table_path())")
+    path = Path(subprocess.check_output([sys.executable, "-c", code], cwd=BACKEND, text=True).strip().splitlines()[-1])
     shutil.copy(path, OUT / "grip_table.npy")
     return path.name
+
+
+def wheel(crate: str) -> str:
+    wheels = sorted((BACKEND / crate / "dist_pyodide").glob("*.whl"))
+    if not wheels:
+        sys.exit(f"no {crate} wheel: build it for Pyodide (backend/fb_core/build_pyodide.sh) and copy it to "
+                 f"backend/{crate}/dist_pyodide")
+    for old in OUT.glob(f"{crate}-*.whl"):
+        old.unlink()
+    shutil.copy(wheels[-1], OUT / wheels[-1].name)
+    return wheels[-1].name
 
 
 def main() -> None:
@@ -75,12 +108,11 @@ def main() -> None:
     lock = json.loads((OUT / "pyodide-lock.json").read_text(encoding="utf-8"))
     for entry in packages(lock).values():
         fetch(entry["file_name"], entry["sha256"])
-    wheels = sorted((BACKEND / "fb_core" / "dist_pyodide").glob("*.whl"))
-    if not wheels:
-        sys.exit("no fb_core wheel: run backend/fb_core/build_pyodide.sh and copy it to dist_pyodide")
-    shutil.copy(wheels[-1], OUT / wheels[-1].name)
+    core, engine = wheel("fb_core"), wheel("fb_engine")
     engine_source()
-    manifest = {"wheel": wheels[-1].name, "table": grip_table()}
+    for old in OUT.glob("fb_grip_table_*.npy"):
+        old.unlink()
+    manifest = {"wheel": core, "wheels": [core, engine], "table": grip_table(), "start": start_minds()}
     (OUT / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
     total = sum(f.stat().st_size for f in OUT.iterdir())
     print(f"{OUT}: {total / 1e6:.1f} MB")

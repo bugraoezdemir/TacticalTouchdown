@@ -6,7 +6,7 @@ const MIN = 0.5;
 const MAX = 2.0;
 const STEP = 0.05;
 
-type Action =
+export type Action =
   | "shoot"
   | "pass_"
   | "dribble"
@@ -26,7 +26,9 @@ type Action =
   | "tempo"
   | "press_aggression"
   | "man_marking"
-  | "wing_attacks";
+  | "wing_attacks"
+  | "defensive_depth"
+  | "offensive_depth";
 type BiasField =
   | "bias_shoot"
   | "bias_pass"
@@ -52,18 +54,19 @@ type BiasField =
 interface Slider {
   key: Action;
   label: string;
-  biasField: BiasField;
+  /** None: a team-only slider, with no per-player value. */
+  biasField?: BiasField;
 }
 
 /** Sliders are a relative bias, never a probability: they do not sum to
  *  anything, and the engine clamps each to [0.5, 2.0]. */
-const ATTACKING: Slider[] = [
+export const ATTACKING: Slider[] = [
   { key: "shoot", label: "Shoot", biasField: "bias_shoot" },
   { key: "pass_", label: "Pass", biasField: "bias_pass" },
   { key: "dribble", label: "Dribble", biasField: "bias_dribble" },
   { key: "direct", label: "Direct pass", biasField: "bias_direct" },
   { key: "one_two", label: "One-two", biasField: "bias_one_two" },
-  { key: "attack_call", label: "Attack call", biasField: "bias_attack_call" },
+  { key: "attack_call", label: "Attack runs", biasField: "bias_attack_call" },
   { key: "pass_range", label: "Pass range", biasField: "bias_pass_range" },
   { key: "possession", label: "Possession", biasField: "bias_possession" },
   { key: "wing_attacks", label: "Wing attacks", biasField: "bias_wing_attacks" },
@@ -74,21 +77,29 @@ const ATTACKING: Slider[] = [
   { key: "roaming", label: "Roaming", biasField: "bias_roaming" },
 ];
 
-const DEFENDING: Slider[] = [
+export const DEFENDING: Slider[] = [
   { key: "pressing", label: "Press numbers", biasField: "bias_pressing" },
   { key: "press_aggression", label: "Press aggression", biasField: "bias_press_aggression" },
   { key: "man_marking", label: "Man marking", biasField: "bias_man_marking" },
 ];
 
-/** Depth stations a player up or down the pitch. It is applied when stations
- *  are recomputed rather than per tick, so it sits with Shape. */
-const SHAPE: Slider[] = [
+/** How high the team plays, without the ball and with it (engine depth.py),
+ *  then width and tightness. Team-wide: a player's own Depth is in PLAYER_SHAPE. */
+export const SHAPE: Slider[] = [
+  { key: "defensive_depth", label: "Defensive depth" },
+  { key: "offensive_depth", label: "Attacking depth" },
+  { key: "breadth", label: "Breadth", biasField: "bias_breadth" },
+  { key: "compactness", label: "Compactness", biasField: "bias_compactness" },
+];
+
+/** Per player: Depth stations him up or down the pitch, in both phases. */
+const PLAYER_SHAPE: Slider[] = [
   { key: "offensiveness", label: "Depth", biasField: "bias_offensiveness" },
   { key: "breadth", label: "Breadth", biasField: "bias_breadth" },
   { key: "compactness", label: "Compactness", biasField: "bias_compactness" },
 ];
 
-const ALL_SLIDERS = [...SHAPE, ...ATTACKING, ...DEFENDING];
+const ALL_SLIDERS = [...PLAYER_SHAPE, ...ATTACKING, ...DEFENDING];
 
 interface Props {
   team: TeamDTO | null;
@@ -136,8 +147,8 @@ export function TacticsPanel({
   }
 
   function playerSliders(p: PlayerDTO, sliders: Slider[]) {
-    return sliders.map(({ key, label, biasField }) => {
-      const raw = p[biasField] as number | null;
+    return sliders.filter((s) => s.biasField).map(({ key, label, biasField }) => {
+      const raw = p[biasField!] as number | null;
       const value = raw ?? team!.tactics[key];
       return (
         <label key={key} className="slider-row">
@@ -152,7 +163,7 @@ export function TacticsPanel({
               onPlayerChange(
                 team!.team_id,
                 p.player_id,
-                biasField,
+                biasField!,
                 Number(e.target.value),
               )
             }
@@ -224,7 +235,7 @@ export function TacticsPanel({
       <h3>Players</h3>
       <ul className="tactics-players">
         {team.players.map((p) => {
-          const overridden = ALL_SLIDERS.some(({ biasField }) => p[biasField] !== null);
+          const overridden = ALL_SLIDERS.some(({ biasField }) => p[biasField!] !== null);
           const open = expanded === p.player_id;
           return (
             <li key={p.player_id} className={overridden ? "has-override" : ""}>
@@ -242,7 +253,7 @@ export function TacticsPanel({
               {open && (
                 <div className="player-sliders">
                   <h4>Shape</h4>
-                  {playerSliders(p, SHAPE)}
+                  {playerSliders(p, PLAYER_SHAPE)}
                   <h4>Attacking</h4>
                   {playerSliders(p, ATTACKING)}
                   <h4>Defending</h4>
@@ -253,7 +264,7 @@ export function TacticsPanel({
                       className="reset-player"
                       onClick={() =>
                         ALL_SLIDERS.forEach(({ biasField }) =>
-                          onPlayerChange(team.team_id, p.player_id, biasField, null),
+                          onPlayerChange(team.team_id, p.player_id, biasField!, null),
                         )
                       }
                     >

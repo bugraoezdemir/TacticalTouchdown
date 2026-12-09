@@ -24,6 +24,7 @@ import numpy as np
 
 from ..ball_physics import travel_ticks
 from ..constants import (
+    BLOCK_RADIUS,
     BLOCKED_LANE_RISK,
     BLOCKING_BODY_RADIUS,
     BLOCKING_MIN_ALONG,
@@ -37,6 +38,10 @@ from ..constants import (
     PRESSER_BLOCK_RANGE,
     PRESSER_SIDE_RISK,
     REACTION_TICKS,
+    READ_PRESSER_AHEAD_RISK,
+    READ_PRESSER_SIDE_RISK,
+    READ_SHIFT_TICKS,
+    READ_WIDTH_TICKS,
     RISK_TAU,
 )
 from .. import kinematics
@@ -54,6 +59,22 @@ _PRESSER_BLOCK_COS = math.cos(math.radians(PRESSER_BLOCK_ANGLE_DEG))
 # either mode without editing the file. A temporary experiment switch, not a
 # permanent knob: once the question is settled one branch gets deleted.
 COMBINE_MODE = os.environ.get("WSFB_COMBINE_MODE", "max")
+
+# The passer reads the defenders (constants READ_*): `read=True` from the
+# passer's own ground passes only (on_ball._batch_lanes and its fallbacks).
+# FB_LANE_READ=0: every lane as before.
+LANE_READ = os.environ.get("FB_LANE_READ", "1") != "0"
+
+
+def shift_logit(p: float, shift: float, slope: float = 1.0) -> float:
+    """sigmoid(shift + slope x logit p): a reading's correction of a
+    probability (constants READ_*). Monotone; 0 and 1 stay exactly 0 and 1."""
+    if p <= 0.0 or p >= 1.0:
+        return 0.0 if p <= 0.0 else 1.0
+    z = shift + slope * math.log(float(p) / (1.0 - float(p)))
+    if z < -700.0:
+        return 0.0
+    return 1.0 / (1.0 + math.exp(-z))
 
 
 def control_radius(player: Player) -> float:
@@ -92,8 +113,11 @@ def opponent_risk(
     delay_ticks: float = 0.0,
     struck: bool = True,
     reach: float | None = None,
+    read: bool = False,
 ) -> float:
     """Probability this one opponent cuts the route out.
+
+    `read`: the passer's reading of him (LANE_READ, constants READ_*).
 
     `reach`: his reach for this ball, if not his control radius.
 
@@ -162,10 +186,11 @@ def opponent_risk(
         # dive model below is kept.)
         meet = np.array([ox + sx * t, oy + sy * t])
         t_opp = float(reach_ticks(
-            opponent.pos, opponent.velocity, opponent.speed, meet, control_radius(opponent)
+            opponent.pos, opponent.velocity, opponent.speed, meet, control_radius(opponent),
+            facing=kinematics.face_if(opponent),          # foresight (kinematics.FORESIGHT)
         ))
         return _finish_risk(
-            t_ball, t_opp, raw_gap, dist_along, opponent, ox, oy, sx, sy, seg_len_sq, struck
+            t_ball, t_opp, raw_gap, dist_along, opponent, ox, oy, sx, sy, seg_len_sq, struck, read
         )
 
     # Reaction time is the cost of *starting to move*, so it scales with how far
@@ -202,7 +227,7 @@ def opponent_risk(
         ramp = min(1.0, gap / REACTION_RAMP_DISTANCE)
         t_opp = reaction_ticks * ramp + travel_ticks_needed
     return _finish_risk(
-        t_ball, t_opp, raw_gap, dist_along, opponent, ox, oy, sx, sy, seg_len_sq, struck
+        t_ball, t_opp, raw_gap, dist_along, opponent, ox, oy, sx, sy, seg_len_sq, struck, read
     )
 
 
@@ -218,6 +243,7 @@ def _finish_risk(
     sy: float,
     seg_len_sq: float,
     struck: bool = True,
+    read: bool = False,
 ) -> float:
     """The race turned into a risk, plus the two body-in-the-way rules.
 
@@ -226,7 +252,14 @@ def _finish_risk(
     """
     # Smooth in the time margin. A hard 1 - t_opp/t_ball had a cliff: arriving
     # one tick early scored ~0.03 while arriving on time scored exactly 0.
-    risk = 1.0 / (1.0 + math.exp(-(t_ball - t_opp) / RISK_TAU))
+    z = (t_ball - t_opp) / RISK_TAU
+    risk = 1.0 / (1.0 + math.exp(-z)) if z > -700.0 else 0.0
+    plain = risk
+    if read:
+        # The passer's reading (constants READ_*): a defender has to be
+        # READ_SHIFT_TICKS early to make it a 50/50.
+        z = (t_ball - t_opp - READ_SHIFT_TICKS) / READ_WIDTH_TICKS
+        risk = 1.0 / (1.0 + math.exp(-z)) if z > -700.0 else 0.0
 
     # A body already standing in the lane is not in a race at all -- the ball
     # has to go through them. The sigmoid is centred on zero margin, so on its
@@ -269,15 +302,33 @@ def _finish_risk(
     py = float(opponent.pos[1]) - oy
     p_dist = math.hypot(px, py)
     if _EPS < p_dist <= PRESSER_BLOCK_RANGE:
-        cos_to_presser = (px * sx + py * sy) / (p_dist * math.sqrt(seg_len_sq))
-        if cos_to_presser >= _PRESSER_BLOCK_COS:
+        seg_len = math.sqrt(seg_len_sq)
+        cos_to_presser = (px * sx + py * sy) / (p_dist * seg_len)
+        if cos_to_presser >= _PRESSER_BLOCK_COS or (struck and _on_foot(px, py, sx, sy, seg_len)):
             risk = max(risk, BLOCKED_LANE_RISK)
         elif struck:
             # Outside the cone he is not in this lane: see PRESSER_SIDE_RISK.
             # Only for a STRUCK ball -- a dribble touch stays at the carrier's
             # feet, where this man really can tackle.
-            risk = min(risk, PRESSER_SIDE_RISK)
+            if not read:
+                risk = min(risk, PRESSER_SIDE_RISK)
+            elif plain > PRESSER_SIDE_RISK:
+                # Read by where he stands: in front of the passer (his point
+                # on the lane beyond the foot), or beside / behind him.
+                risk = READ_PRESSER_AHEAD_RISK if dist_along > 0.0 else READ_PRESSER_SIDE_RISK
     return risk
+
+
+def _on_foot(px: float, py: float, sx: float, sy: float, seg_len: float) -> bool:
+    """Under facing: a man beside the kicker whose body the ball's line
+    passes through (within BLOCK_RADIUS, ahead of the foot) blocks it in its
+    first tick (physics._blocks), wherever the presser cone points -- and it
+    comes straight back. Facing narrowed the other options until shooters
+    struck into such a man again and again."""
+    if not kinematics.FACING:
+        return False
+    along = (px * sx + py * sy) / seg_len
+    return along > 0.0 and abs(px * sy - py * sx) / seg_len <= BLOCK_RADIUS
 
 
 def route_survival(
@@ -290,8 +341,14 @@ def route_survival(
     is_shot: bool = False,
     delay_ticks: float = 0.0,
     struck: bool = True,
+    read: bool = False,
+    keeper_shift: float | None = None,
 ) -> float:
     """P(ball travels origin -> target without being intercepted). In [0, 1].
+
+    `read`: the passer's reading of the defenders (LANE_READ).
+    `keeper_shift`: the shooter's reading of the keeper (READ_KEEPER_GROUND):
+    the keeper's risk, logit-shifted.
 
     `delay_ticks` defers the moment the pass is played -- see opponent_risk.
 
@@ -310,6 +367,24 @@ def route_survival(
     nothing, the hypothesis is wrong.
     """
     excluded = set(exclude_ids)
+    if COMBINE_MODE == "max" and _rust_risk_on():
+        # The field in one Rust call (fb_core lanes); a keeper facing a shot, or read by the shooter, as before.
+        rest, keepers = [], []
+        for opp in blockers:
+            if opp.player_id in excluded or opp.speed < _EPS:
+                continue
+            (keepers if opp.position == "GK" and (is_shot or keeper_shift is not None) else rest).append(opp)
+        worst = 0.0
+        if rest:
+            worst = float(_rust_worst(origin, np.asarray(target, float)[None, :2], np.array([float(speed)]),
+                                      np.array([float(delay_ticks)]), friction, rest, struck, read)[0])
+        for opp in keepers:
+            r = opponent_risk(opp, origin, target, speed, friction, is_shot=is_shot, delay_ticks=delay_ticks,
+                              struck=struck, read=read)
+            if keeper_shift is not None:
+                r = shift_logit(r, keeper_shift)
+            worst = max(worst, r)
+        return 0.0 if worst >= 1.0 else 1.0 - worst
     if COMBINE_MODE == "max":
         worst = 0.0
         for opp in blockers:
@@ -317,7 +392,9 @@ def route_survival(
                 continue
             r = opponent_risk(opp, origin, target, speed, friction,
                           is_shot=is_shot, delay_ticks=delay_ticks,
-                              struck=struck)
+                              struck=struck, read=read)
+            if keeper_shift is not None and opp.position == "GK":
+                r = shift_logit(r, keeper_shift)
             if r > worst:
                 worst = r
                 if worst >= 1.0:
@@ -330,7 +407,7 @@ def route_survival(
             continue
         r = opponent_risk(opp, origin, target, speed, friction,
                           is_shot=is_shot, delay_ticks=delay_ticks,
-                              struck=struck)
+                              struck=struck, read=read)
         if r > 0.0:
             clear *= 1.0 - r
             if clear < 1e-6:
@@ -346,11 +423,13 @@ def lofted_survival(
     blockers: Sequence[Player],
     exclude_ids: Iterable[int] = (),
     upto: float = 1.0,
+    delay_ticks: float = 0.0,
 ) -> float:
     """P(a lofted ball origin -> target is not cut out in flight). In [0, 1].
 
     `upto` (fraction of the distance) stops the lane early, for a ball whose
     arrival is contested by the reception race instead -- a cross.
+    `delay_ticks`: how long before it can be played (see opponent_risk).
 
     Over the top of everyone in between: it can only be reached where it is
     low enough -- rising off the passer's foot, and dropping onto the landing
@@ -359,7 +438,7 @@ def lofted_survival(
     The rising part is the ordinary struck-ball lane, presser rules included:
     a man at the passer's feet can still charge it down.
     """
-    from ..ball_flight import below_window, flight_ticks
+    from ..ball_flight import air_dist, air_pace, air_ticks, below_window, flight_ticks
     from ..constants import GK_REACH_HEIGHT, HEADER_HEIGHT, RISING_REACH
     from ..physics import in_penalty_area
 
@@ -372,6 +451,39 @@ def lofted_survival(
     excluded = set(exclude_ids)
     windows: dict[float, tuple[float, float]] = {}
     worst = 0.0
+    if _rust_risk_on():
+        # The same races, the men grouped by how high they reach (a keeper in his area), each group's two parts of
+        # the lane in one Rust call (fb_core lanes; the fall raced as a ball not struck).
+        groups: dict[float, list] = {}
+        for opp in blockers:
+            if opp.player_id in excluded or opp.speed < _EPS:
+                continue
+            ceiling = HEADER_HEIGHT
+            if opp.position == "GK" and in_penalty_area(target, 0.0 if opp.assigned_pos[0] < 52.5 else 105.0):
+                ceiling = GK_REACH_HEIGHT
+            groups.setdefault(ceiling, []).append(opp)
+        o = np.asarray(origin, float)[:2]
+        for ceiling, opps in groups.items():
+            # As below: the window for a height is the first man's of that height (a keeper's rise is his reach).
+            rise = ceiling if opps[0].position == "GK" else min(ceiling, RISING_REACH)
+            up, _ = below_window(vz0, rise)
+            over, down = below_window(vz0, ceiling)
+            if over >= down:
+                down = T / 2.0
+            d_up = min(dist * upto, air_dist(vh, up))
+            if d_up > 0.05:
+                worst = max(worst, float(_rust_worst(o, (o + unit * d_up)[None, :], np.array([d_up / air_ticks(vh, d_up)]),
+                                                     np.array([float(delay_ticks)]), 0.0, opps, True)[0]))
+            d_down = min(dist, air_dist(vh, down))
+            d_end = dist * upto
+            if d_down < d_end - 0.05 and down < T:
+                pace = air_pace(vh, down)
+                worst = max(worst, float(_rust_worst(o + unit * d_down, (o + unit * d_end)[None, :],
+                                                     np.array([(d_end - d_down) / air_ticks(pace, d_end - d_down)]),
+                                                     np.array([float(delay_ticks) + down]), 0.0, opps, False)[0]))
+            if worst >= 1.0:
+                return 0.0
+        return 1.0 - worst
     for opp in blockers:
         if opp.player_id in excluded:
             continue
@@ -388,15 +500,20 @@ def lofted_survival(
             windows[ceiling] = (up, down)
         t_up, t_down = windows[ceiling]
         risk = 0.0
-        d_up = min(dist * upto, t_up * vh)
+        # Against the air (ball_flight.AIR_DRAG) each part is raced at its
+        # mean pace: right at both ends of it.
+        d_up = min(dist * upto, air_dist(vh, t_up))
         if d_up > 0.05:
-            risk = opponent_risk(opp, origin, origin + unit * d_up, vh, 0.0, struck=True)
-        d_down = min(dist, t_down * vh)
+            risk = opponent_risk(opp, origin, origin + unit * d_up, d_up / air_ticks(vh, d_up), 0.0,
+                                 struck=True, delay_ticks=delay_ticks)
+        d_down = min(dist, air_dist(vh, t_down))
         d_end = dist * upto
         if d_down < d_end - 0.05 and t_down < T:
+            pace = air_pace(vh, t_down)
             risk = max(risk, opponent_risk(
-                opp, origin + unit * d_down, origin + unit * d_end, vh, 0.0,
-                delay_ticks=t_down, struck=False,
+                opp, origin + unit * d_down, origin + unit * d_end,
+                (d_end - d_down) / air_ticks(pace, d_end - d_down), 0.0,
+                delay_ticks=delay_ticks + t_down, struck=False,
             ))
         if risk > worst:
             worst = risk
@@ -427,7 +544,9 @@ def bend_miss(keeper: Player, origin: np.ndarray, target: np.ndarray, vh: float,
     across = float(target[1]) - float(keeper.pos[1])
     if across * bends_to > 0.0:
         return miss
-    ticks = float(np.hypot(offset[0], offset[1])) / vh
+    from ..ball_flight import air_ticks
+
+    ticks = air_ticks(vh, float(np.hypot(offset[0], offset[1])))
     return miss if abs(across) + miss <= GK_DIVE_SPEED * (ticks - GK_REACTION_TICKS) else 0.0
 
 
@@ -438,8 +557,11 @@ def lofted_shot_survival(
     vz0: float,
     blockers: Sequence[Player],
     curl: float = 0.0,
+    delay_ticks: float = 0.0,
+    keeper_shift: float | None = None,
 ) -> float:
     """P(a lofted shot gets to the goal line past everybody). In [0, 1].
+    `delay_ticks`: how long before it can be struck (see opponent_risk).
 
     lofted_survival for a ball that does not come to earth at `target`: it
     crosses the line in the air. It can be reached rising off his foot, and
@@ -450,14 +572,14 @@ def lofted_shot_survival(
     A bent shot (`curl`) goes round the straight line: each part of the lane
     is raced in two chords of its arc, so a man on the line may not be in it.
     """
-    from ..ball_flight import arc_point, below_window, height_at
+    from ..ball_flight import air_dist, air_ticks, arc_point, below_window, height_at
     from ..constants import GK_REACH_HEIGHT, HEADER_HEIGHT, RISING_REACH
 
     offset = np.asarray(target, float) - np.asarray(origin, float)
     dist = float(np.hypot(offset[0], offset[1]))
     if dist < _EPS or vh < _EPS:
         return 1.0
-    at_line = dist / vh
+    at_line = air_ticks(vh, dist)
     turn = curl * at_line
     lane = [(0.0, 0.5), (0.5, 1.0)] if curl != 0.0 else [(0.0, 1.0)]
 
@@ -466,10 +588,15 @@ def lofted_shot_survival(
         out = 0.0
         for a, b in lane:
             start = t0 + (t1 - t0) * a
+            end = t0 + (t1 - t0) * b
+            # Shares of the way by distance, the air slowing it
+            # (ball_flight.AIR_DRAG); the piece raced at its mean pace.
+            s0, s1 = air_dist(vh, start), air_dist(vh, end)
             out = max(out, opponent_risk(
-                opp, arc_point(origin, target, min(1.0, start / at_line), turn),
-                arc_point(origin, target, min(1.0, (t0 + (t1 - t0) * b) / at_line), turn),
-                vh, 0.0, delay_ticks=start, **race))
+                opp, arc_point(origin, target, min(1.0, s0 / dist), turn),
+                arc_point(origin, target, min(1.0, s1 / dist), turn),
+                (s1 - s0) / max(end - start, 1e-9) if end > start else vh,
+                0.0, delay_ticks=delay_ticks + start, **race))
         return out
 
     windows: dict[bool, tuple[float, float]] = {}
@@ -488,6 +615,9 @@ def lofted_shot_survival(
         risk = along(0.0, min(at_line, t_up), is_shot=dives, struck=True, reach=reach)
         if t_down < at_line:
             risk = max(risk, along(t_down, at_line, is_shot=dives, struck=False, reach=reach))
+        if keeper and keeper_shift is not None:
+            # The shooter's reading of the keeper (READ_KEEPER_LOFTED).
+            risk = shift_logit(risk, keeper_shift)
         if risk > worst:
             worst = risk
             if worst >= 1.0:
@@ -520,6 +650,50 @@ def _travel_ticks_many(speed: np.ndarray, friction: float, dist: np.ndarray) -> 
     return np.where(dist <= 0.0, 0.0, out)
 
 
+_FACED_LANES: list = []
+
+# The pass-risk races in Rust (fb_core lanes) for lofted balls and single routes too (2026-11-17, speed): the same
+# rules as opponent_risk, one call for a group of opponents. FB_RUST_RISK=0: one opponent at a time in Python.
+RUST_RISK = __import__("os").environ.get("FB_RUST_RISK", "1") != "0"
+_STRUCK_LANES: list = []
+
+
+def _rust_risk_on() -> bool:
+    if not (RUST_RISK and kinematics.INERTIA and kinematics._rust is not None):
+        return False
+    if not _STRUCK_LANES:
+        sig = getattr(kinematics._rust.lanes, "__text_signature__", None) or ""
+        _STRUCK_LANES.append("struck" in sig and "facing" in sig)
+    return _STRUCK_LANES[0]
+
+
+def _rust_worst(origin, targets: np.ndarray, speeds: np.ndarray, delays: np.ndarray, friction: float,
+                opps: Sequence[Player], struck: bool = True, read: bool = False) -> np.ndarray:
+    """The worst opponent's risk to each target from `origin` (opponent_risk's rules, its inertia branch)."""
+    if not opps:
+        return np.zeros(len(targets))
+    if kinematics.GRIP and not kinematics._grip_flat:
+        kinematics.grip_table()
+    P = np.array([o.pos for o in opps], dtype=float)
+    V = np.array([o.velocity for o in opps], dtype=float)
+    spd = np.array([o.speed for o in opps], dtype=float)
+    ctrl = np.array([control_radius(o) for o in opps], dtype=float)
+    F = kinematics.faces_if(opps)
+    out = kinematics._rust.lanes(float(origin[0]), float(origin[1]), np.ascontiguousarray(targets, dtype=float),
+                                 np.ascontiguousarray(speeds, dtype=float), np.ascontiguousarray(delays, dtype=float),
+                                 float(friction), P, V, spd, ctrl, kinematics.GRIP, bool(read), F, bool(struck))
+    return 1.0 - np.asarray(out, float)
+
+
+def _faced_lanes() -> bool:
+    """Whether the fb_core wheel takes the facing in lanes (a wheel built
+    before foresight does not: the numpy route then serves it)."""
+    if not _FACED_LANES:
+        sig = getattr(kinematics._rust.lanes, "__text_signature__", None) or ""
+        _FACED_LANES.append("facing" in sig)
+    return _FACED_LANES[0]
+
+
 def route_survival_many(
     origin: np.ndarray,
     targets: np.ndarray,
@@ -527,6 +701,7 @@ def route_survival_many(
     friction: float,
     blockers: Sequence[Player],
     delays: np.ndarray | None = None,
+    read: bool = False,
 ) -> np.ndarray:
     """route_survival for many targets at once (passes only, no exclusions).
 
@@ -544,7 +719,7 @@ def route_survival_many(
     if COMBINE_MODE != "max":
         return np.array([
             route_survival(origin, targets[i], float(speeds[i]), friction, blockers,
-                           delay_ticks=float(delays[i]))
+                           delay_ticks=float(delays[i]), read=read)
             for i in range(m)
         ])
     opps = [o for o in blockers if o.speed >= _EPS]
@@ -554,12 +729,19 @@ def route_survival_many(
     V = np.array([o.velocity for o in opps], dtype=float)
     spd = np.array([o.speed for o in opps], dtype=float)              # (N,)
     ctrl = np.array([control_radius(o) for o in opps], dtype=float)
-    if kinematics.INERTIA and kinematics._rust is not None:
+    F = kinematics.faces_if(opps)        # foresight: their facing too (kinematics.FORESIGHT)
+    if kinematics.INERTIA and kinematics._rust is not None and (F is None or _faced_lanes()):
         if kinematics.GRIP and not kinematics._grip_flat:
             kinematics.grip_table()
+        if F is not None:
+            return kinematics._rust.lanes(
+                float(origin[0]), float(origin[1]), targets, np.array(speeds), np.array(delays),
+                friction, P, V, spd, ctrl, kinematics.GRIP, bool(read), F,
+            )
         return kinematics._rust.lanes(
             float(origin[0]), float(origin[1]), targets, np.array(speeds), np.array(delays),
-            friction, P, V, spd, ctrl, kinematics.GRIP,
+            # `read` only when on: a wheel built before it still serves the rest.
+            friction, P, V, spd, ctrl, kinematics.GRIP, *((True,) if read else ()),
         )
     E = P + V * REACTION_TICKS
 
@@ -591,12 +773,15 @@ def route_survival_many(
         # Same rule as opponent_risk: physics from his position and velocity
         # to the lane point, no reaction delay. Passes only, so no keeper dive.
         meet = o[None, None, :] + S[:, None, :] * t[:, :, None]          # (M,N,2)
-        t_opp = reach_ticks(P[None, :, :], V[None, :, :], spd[None, :], meet, ctrl[None, :])
+        t_opp = reach_ticks(P[None, :, :], V[None, :, :], spd[None, :], meet, ctrl[None, :],
+                            facing=None if F is None else F[None, :, :])
     else:
         ramp = np.minimum(1.0, gap / REACTION_RAMP_DISTANCE)
         t_opp = np.where(gap <= _EPS, 0.0, REACTION_TICKS * ramp + gap / spd[None, :])
     with np.errstate(over="ignore"):
-        risk = 1.0 / (1.0 + np.exp(-(t_ball - t_opp) / RISK_TAU))
+        plain = 1.0 / (1.0 + np.exp(-(t_ball - t_opp) / RISK_TAU))
+        risk = (1.0 / (1.0 + np.exp(-(t_ball - t_opp - READ_SHIFT_TICKS) / READ_WIDTH_TICKS))
+                if read else plain)
     block = (raw_gap <= BLOCKING_BODY_RADIUS) & (dist_along >= BLOCKING_MIN_ALONG) & (t_ball > 0.0)
     risk = np.where(block, np.maximum(risk, BLOCKED_LANE_RISK), risk)
 
@@ -606,9 +791,18 @@ def route_survival_many(
             / (np.maximum(pd, _EPS)[None, :] * np.sqrt(seg2s)[:, None]))
     near = (pd[None, :] > _EPS) & (pd[None, :] <= PRESSER_BLOCK_RANGE)
     cone = near & (cosp >= _PRESSER_BLOCK_COS)
+    if kinematics.FACING:
+        seg = np.sqrt(seg2s)[:, None]
+        along = (S[:, None, 0] * Dp[None, :, 0] + S[:, None, 1] * Dp[None, :, 1]) / seg
+        off_line = np.abs(Dp[None, :, 0] * S[:, None, 1] - Dp[None, :, 1] * S[:, None, 0]) / seg
+        cone |= near & (along > 0.0) & (off_line <= BLOCK_RADIUS)    # _on_foot
     risk = np.where(cone, np.maximum(risk, BLOCKED_LANE_RISK), risk)
     # Passes only, so always a struck ball: see PRESSER_SIDE_RISK.
-    risk = np.where(near & ~cone, np.minimum(risk, PRESSER_SIDE_RISK), risk)
+    if read:
+        side = np.where(dist_along > 0.0, READ_PRESSER_AHEAD_RISK, READ_PRESSER_SIDE_RISK)
+        risk = np.where(near & ~cone & (plain > PRESSER_SIDE_RISK), side, risk)
+    else:
+        risk = np.where(near & ~cone, np.minimum(risk, PRESSER_SIDE_RISK), risk)
     risk = np.where(alive, risk, 0.0)
 
     worst = risk.max(axis=1)

@@ -14,13 +14,17 @@ Two objectives share one skeleton:
                        from"
 """
 from __future__ import annotations
+from ..ball_physics import nominal_pass_speeds as _nps
 
 import math
 import os
 from dataclasses import dataclass
 
 import numpy as np
+from .. import soft as _soft
+from .. import hold as _hold
 
+from . import mind as _mind
 from ..constants import SUPPORT_BEHIND_MARGIN, SUPPORT_SPRINT_GAP, TIMED_RUN_EARLY_TICKS, TIMED_RUN_MIN_SHARE
 from ..constants import (
     COME_TO_BALL_FROM_TICKS,
@@ -141,7 +145,8 @@ from ..constants import (
     TICK_RATE,
 )
 from .. import kinematics
-from ..ball_flight import airborne, height_after, trajectory, within_reach
+from .. import depth as _depth
+from ..ball_flight import air_ticks, airborne, height_after, trajectory, within_reach
 from ..geometry import distance, normalize
 from ..kinematics import reach_ticks
 from ..offside import offside_line, onside_limit
@@ -151,6 +156,7 @@ from .candidates import dribble_top_speed
 from . import pace as _pace
 from . import tick_cache
 from .interception import caught_out, control_radius, route_survival, route_survival_many
+from . import interception as _interception
 from .marginal import marginal_contribution
 from .shape_call import SHAPE_CALL, ShapeCall, called_station
 from .pursuit import (
@@ -210,6 +216,32 @@ class OffBallAction:
     press_velocity: np.ndarray | None = None
     # The man he is marking; see Player.marking_id.
     marking_id: int | None = None
+    # FB_SMOOTH_PACE: how far between his jog (0) and his sprint (1) he runs, when the choice was made by a distance;
+    # None: the sprint flag decides, as before. See _ramp.
+    sprint_share: float | None = None
+
+
+# -- Smooth pace (FB_SMOOTH_PACE, off by default; workplan 10.11, chaos step 2, 2026-11-24) -------------------------
+# Whether a player sprints was decided by fixed cut-offs (spot more than 12 m away, more than 4 m on a run in behind,
+# 3 or 10 m back into shape, the marker's gap, the keeper's 4 m): a target at the cut-off switched his speed on a
+# fraction of a millimetre, the largest single cause of two near-identical runs parting (79 of 161 partings over 400
+# starts, scratch/personal/drill/parting.py). With the switch on his speed rises gradually from a jog to a sprint over
+# PACE_BAND_M centred on each cut-off (and the man-speed and offside-line tests likewise), so a hair moves it a hair.
+SMOOTH_PACE = os.environ.get("FB_SMOOTH_PACE", "0") == "1"
+PACE_BAND_M = float(os.environ.get("FB_PACE_BAND", "4.0"))
+PACE_BAND_SPEED = 0.2    # x his top speed: the band of the marker's "man quicker than my jog" test
+
+
+def _ramp(x: float, cut: float, band: float) -> float:
+    """0 below cut - band/2, 1 above cut + band/2, linear in between: the smooth form of x > cut."""
+    if band <= 0.0:
+        return 1.0 if x > cut else 0.0
+    return min(1.0, max(0.0, (x - cut) / band + 0.5))
+
+
+def _paced(target, share: float, **kw) -> OffBallAction:
+    """An action whose pace is a share between jog and sprint (the flag: the nearer one, for anything reading it)."""
+    return OffBallAction(target, sprint=share > 0.5, sprint_share=share, **kw)
 
 
 # -- Entry point --------------------------------------------------------------
@@ -220,6 +252,8 @@ def off_ball_decision(
     committed: list[tuple[int, np.ndarray]] | None = None,
 ) -> OffBallAction:
     committed = committed or []
+    kinematics.DECIDER = player.team_id
+    _mind.enter(state.get_team(player.team_id), player)
 
     team = state.get_team(player.team_id)
     own_goal_x = LEFT_GOAL_X if team.direction == 1 else RIGHT_GOAL_X
@@ -353,6 +387,7 @@ def off_ball_decision(
                 state.ball.pos, state.ball.velocity, _ball_friction(state.ball),
                 player, attacking_goal_x, state.opponents_of(player.team_id),
                 height=state.ball.height, vz=state.ball.vz,
+                receiver_of_pass=state.ball.intended_receiver_id == player.player_id,
             )
             meet = _clamp_to_pitch(meet)
             if float(np.linalg.norm(state.ball.velocity)) <= 1e-9:
@@ -499,7 +534,7 @@ def _out_of_possession(
     # expresses "urgency rises as the ball approaches our goal" instead of four
     # separately tuned knobs.
     danger = _danger(ball.pos, own_goal_x)
-    pressing *= 1.0 + DANGER_PRESS_GAIN * danger
+    pressing *= 1.0 + _mind.of(team, player).DANGER_PRESS_GAIN * danger
 
     # A player DRIBBLING the ball is the carrier too. Every dribble touch
     # releases ownership, so keyed on `owner` alone a player running at goal was
@@ -533,7 +568,7 @@ def _out_of_possession(
         )
         _, cover = marginal_contribution(player, ball.pos, t_arrive, committed, state)
         outlets = opponent_outlets(state, owner)
-        lam = compute_lambda(confidence, cover, outlets, 1.0 + DANGER_PRESS_GAIN * danger)
+        lam = compute_lambda(confidence, cover, outlets, 1.0 + _mind.of(team, player).DANGER_PRESS_GAIN * danger)
         target = aim_point(ball.pos, heading, carrier_speed, t_arrive, lam)
         lead = target
         # Press aggression: on the way to the ball, onto the lane of the pass
@@ -569,7 +604,12 @@ def _out_of_possession(
             target = target + (goal_side - target) * weight
 
     target = _clamp_to_pitch(target)
-
+    # Defensive depth (depth.py): below neutral the block waits -- nobody steps
+    # out to the carrier until he is near enough to our goal.
+    if _soft.SOFT_BRANCH:
+        wait = owner is not None and not _depth.engage_soft(state, team, ball.pos)
+    else:
+        wait = owner is not None and not _depth.engage_here(team, ball.pos)
 
     # Engagement is a question of who arrives FIRST, not of who could arrive at
     # all. Absolute reach probability is ~0.99 for everyone within a few metres,
@@ -577,7 +617,7 @@ def _out_of_possession(
     # every player concluded they were redundant -- including one standing 3 m
     # from a free ball.
     if not ZONAL_MARKING:
-        if _should_engage(
+        if not wait and _should_engage(
             player, target, t_arrive, committed, state, pressing,
             carrier=owner, own_goal_x=own_goal_x, danger=danger,
         ):
@@ -590,7 +630,7 @@ def _out_of_possession(
     if COVER_PRESS and owner is not None:
         # A carrier: the team decides together who steps out (_press_set);
         # everyone else marks, with the pressers' men shared out among them.
-        pressers = _press_set(state, team, owner, own_goal_x)
+        pressers = () if wait else _press_set(state, team, owner, own_goal_x)
         if player.player_id in pressers:
             return OffBallAction(
                 _spread_from_teammates(target, player, state, committed), sprint=True,
@@ -600,15 +640,90 @@ def _out_of_possession(
         if mark is not None:
             return mark
         return _hold_shape(player, state, team, defensive_bias(player, team), committed)
-    if _should_engage(
-        player, target, t_arrive, committed, state, pressing,
-        carrier=owner, own_goal_x=own_goal_x, danger=danger,
-    ) and _may_leave_zone(
-        player, state, team, owner, own_goal_x, danger, target, t_arrive, engaged,
-    ):
+    # Defending as a POOL of options (WP8 task 8.3, 2026-11-12): go at the ball
+    # (press the carrier, or the loose ball), mark his man, hold his zone --
+    # today's rules, which pick the first that applies in that order -- and,
+    # when something asks to see the whole pool (DEF_POOL_HOOK: the logger, the
+    # learner), options the rules never pick: mark another man near him, cut
+    # the lane to one of the carrier's outlets, recover goal-side of the ball.
+    # Without the hook only what the rules need is built: the same choices,
+    # tick for tick, at the same cost.
+    # FB_DEF_POOL (workplan 8.12): facing a carrier, the pool is SCORED
+    # (decisions/def_pool.py) instead of taken in rule order; a loose ball
+    # stays with the rules.
+    from . import def_pool as _def_pool
+    scored = _def_pool.DEF_POOL and owner is not None
+    full = DEF_POOL_HOOK is not None or scored
+    pool = _defending_pool(player, state, team, owner, committed, engaged, target, t_arrive,
+                           wait, pressing, own_goal_x, danger, full)
+    chosen = None
+    if scored:
+        chosen = _def_pool.choose(player, state, team, owner, committed, engaged, pool,
+                                  own_goal_x, danger, wait)
+    if chosen is None:
+        chosen = _rule_pick(pool, full)
+    if chosen.kind in ("press", "loose", "choke"):
+        engaged.append(player.player_id)
+    if DEF_POOL_HOOK is not None:
+        DEF_POOL_HOOK(player, state, pool, chosen)
+    return chosen.action
+
+
+@dataclass
+class DefOption:
+    """One option of a defender's pool. `rule_order` is its place in today's
+    rule chain (0 go at the ball, 1 mark his man, 2 hold; 99 the rules never
+    pick it). Built lazily: `resolve` works out whether the rules would allow
+    it (`eligible`) and the action that plays it."""
+    kind: str
+    rule_order: int = 99
+    opponent_id: int | None = None
+    make: object = None
+    eligible: bool | None = None
+    action: "OffBallAction | None" = None
+
+    def resolve(self) -> bool:
+        if self.eligible is None:
+            self.eligible, self.action = self.make()
+        return self.eligible
+
+
+def _rule_pick(pool: list, resolve_all: bool) -> "DefOption":
+    """Today's rules: the first option, in rule order, that applies. With
+    `resolve_all` every option is worked out first (none of it changes state)."""
+    if resolve_all:
+        for o in pool:
+            o.resolve()
+        # An option with nothing to play (no man of his to mark) drops out.
+        pool[:] = [o for o in pool if o.action is not None]
+    for o in sorted((o for o in pool if o.rule_order < 99), key=lambda o: o.rule_order):
+        if o.resolve():
+            return o
+    raise RuntimeError("hold always applies")
+
+
+DEF_POOL_HOOK = None          # fn(player, state, pool, chosen); None: the rules only
+DEF_MARK_GOALSIDE_M = 1.5     # extra options: a man marked this far goal-side of him
+DEF_EXTRA_MARKS = 3           # extra options: the nearest men to mark
+DEF_EXTRA_OUTLETS = 2         # extra options: the carrier's nearest outlets to cut
+DEF_RECOVER_SHARE = 0.35      # extra options: recover this share of the way from ball to goal
+
+
+def _defending_pool(player, state, team, owner, committed, engaged, target, t_arrive,
+                    wait, pressing, own_goal_x, danger, full) -> list:
+    goal = np.array([own_goal_x, GOAL_CENTER_Y])
+
+    def go_at_ball():
+        ok = (not wait and _should_engage(
+            player, target, t_arrive, committed, state, pressing,
+            carrier=owner, own_goal_x=own_goal_x, danger=danger,
+        ) and _may_leave_zone(
+            player, state, team, owner, own_goal_x, danger, target, t_arrive, engaged,
+        ))
+        if not ok and not full:
+            return False, None          # the rules will not take it: nothing to build
         first = not engaged
         in_shot = owner is not None and _in_the_shot(player, state, owner, own_goal_x, engaged)
-        engaged.append(player.player_id)
         # A loose ball is attacked through its meeting point; a carrier is
         # closed down hard, braking only as late as he can, on his motion.
         # The FIRST man on a carrier goes straight to him: spreading him off
@@ -618,30 +733,111 @@ def _out_of_possession(
         # arrive from other angles.
         aim = target if ((first or in_shot) and owner is not None) else \
             _spread_from_teammates(target, player, state, committed)
-        return OffBallAction(
+        return ok, OffBallAction(
             aim, sprint=True,
             through=owner is None,
             press_velocity=owner.velocity.copy() if owner is not None else None,
         )
 
-    # Not going at the ball: defend the zone. The station drift uses the
-    # player's OWN pressing, not the danger-raised figure -- urgency near goal
-    # is spent on the presser and on tighter marking, not on the whole team
-    # collapsing toward the ball and leaving its men.
-    base_pressing = defensive_bias(player, team)
-    mark = _mark_action(player, state, team, owner, own_goal_x, set(engaged))
-    if mark is not None:
-        return mark
-    # Holding his ground, he keeps off the others holding theirs, not off the
-    # men going at the ball: stepping away from them opens the way behind them.
-    if FRONT_MAN:
-        committed = [(pid, spot) for pid, spot in committed if pid not in engaged]
-    return _hold_shape(player, state, team, base_pressing, committed)
+    def mark_his_man():
+        # Not going at the ball: defend the zone. The station drift uses the
+        # player's OWN pressing, not the danger-raised figure -- urgency near
+        # goal is spent on the presser and on tighter marking, not on the whole
+        # team collapsing toward the ball and leaving its men.
+        mark = _mark_action(player, state, team, owner, own_goal_x, set(engaged))
+        return mark is not None, mark
+
+    def hold():
+        # Holding his ground, he keeps off the others holding theirs, not off
+        # the men going at the ball: stepping away from them opens the way
+        # behind them.
+        kept = committed
+        if FRONT_MAN:
+            kept = [(pid, spot) for pid, spot in committed if pid not in engaged]
+        return True, _hold_shape(player, state, team, defensive_bias(player, team), kept)
+
+    pool = [DefOption("press" if owner is not None else "loose", 0, None if owner is None else owner.player_id,
+                      go_at_ball),
+            DefOption("mark", 1, None, mark_his_man),
+            DefOption("hold", 2, None, hold)]
+    if not full:
+        return pool
+    opps = [o for o in state.opponents_of(player.team_id) if o.position != "GK"
+            and (owner is None or o.player_id != owner.player_id)]
+    near = sorted(opps, key=lambda o: distance(o.pos, player.pos))[:DEF_EXTRA_MARKS]
+    for o in near:
+        def mk(o=o):
+            spot = o.pos + normalize(goal - o.pos) * DEF_MARK_GOALSIDE_M
+            return False, OffBallAction(_clamp_to_pitch(spot), sprint=True, marking_id=o.player_id)
+        pool.append(DefOption("mark_other", 99, o.player_id, mk))
+    if owner is not None:
+        outlets = sorted(opps, key=lambda o: distance(o.pos, owner.pos))[:DEF_EXTRA_OUTLETS]
+        for o in outlets:
+            def cut(o=o):
+                seg = o.pos - owner.pos
+                n2 = max(float(seg @ seg), 1e-9)
+                f = min(0.8, max(0.2, float((player.pos - owner.pos) @ seg) / n2))
+                return False, OffBallAction(_clamp_to_pitch(owner.pos + seg * f), sprint=True)
+            pool.append(DefOption("cut", 99, o.player_id, cut))
+
+    def recover():
+        spot = state.ball.pos + (goal - state.ball.pos) * DEF_RECOVER_SHARE
+        return False, OffBallAction(_clamp_to_pitch(spot), sprint=True)
+    pool.append(DefOption("recover", 99, None, recover))
+    return pool
 
 
 # Box roles per attacking team, worked out once per tick: the same for every
 # teammate, and the role holders must be chosen jointly (one per role).
 _BOX_ROLES: dict = {}
+
+
+def box_slots(m) -> list:
+    """This mind's box spots in the order they are filled: (role, m from our
+    goal line, m across toward the ball's side, belief). With the engine's
+    mind: BOX_SLOTS as they stand."""
+    from ..constants import BOX_DEPTH_MAX, BOX_EDGE_SLOT, PENALTY_AREA_WIDTH
+    belief = {"near post": m.BOX_NEAR_POST, "far post": m.BOX_FAR_POST, "cut-back": m.BOX_CUT_BACK}
+    out = []
+    for role, depth, across in BOX_SLOTS:
+        if m.BOX_DEPTH_SCALE != 1.0:
+            depth = PITCH_LENGTH - min(BOX_DEPTH_MAX, (PITCH_LENGTH - depth) * m.BOX_DEPTH_SCALE)
+        if m.BOX_SPREAD_SCALE != 1.0:
+            half = PENALTY_AREA_WIDTH / 2.0 - 1.0
+            across = min(half, max(-half, across * m.BOX_SPREAD_SCALE))
+        out.append((role, depth, across, belief.get(role, 1.0)))
+    if any(s[3] != 1.0 for s in out):
+        out.sort(key=lambda s: -s[3])              # stable: equal beliefs keep the engine's order
+    if m.BOX_NUMBERS > len(out):
+        out.append(BOX_EDGE_SLOT + (1.0,))
+    return out[:max(1, m.BOX_NUMBERS)]
+
+
+def box_spot_weight(point, team, ball_y: float, m) -> float:
+    """The mind's belief in the box spot a cross lands at; 1.0 away from the
+    spots, and always with the engine's mind."""
+    if m.BOX_NEAR_POST == 1.0 and m.BOX_FAR_POST == 1.0 and m.BOX_CUT_BACK == 1.0:
+        return 1.0
+    from ..constants import BOX_ROLE_RADIUS
+    side = 1.0 if ball_y >= GOAL_CENTER_Y else -1.0
+    best, weight = BOX_ROLE_RADIUS, 1.0
+    for _, depth, across, belief in box_slots(m):
+        x = depth if team.direction == 1 else PITCH_LENGTH - depth
+        gap = math.hypot(float(point[0]) - x, float(point[1]) - (GOAL_CENTER_Y + side * across))
+        if gap <= best:
+            best, weight = gap, belief
+    return weight
+
+
+def _cross_is_on(state: GameState, team: Team) -> bool:
+    """A cross is in the air, or a teammate has the ball where he can cross."""
+    if state.ball.is_cross:
+        return True
+    owner = state.get_ball_owner()
+    if owner is None or owner.team_id != team.team_id:
+        return False
+    from .candidates import _in_cross_zone
+    return _in_cross_zone(owner, team)
 
 
 def _box_roles(state: GameState, team: Team) -> tuple[float, dict[int, np.ndarray]]:
@@ -659,7 +855,7 @@ def _box_roles(state: GameState, team: Team) -> tuple[float, dict[int, np.ndarra
     if cached is not None and cached[0] == key:
         return cached[1], cached[2]
     up = float(ball.pos[0]) if team.direction == 1 else PITCH_LENGTH - float(ball.pos[0])
-    t = min(1.0, max(0.0, (up - BOX_ATTACK_FROM) / (BOX_ATTACK_FULL - BOX_ATTACK_FROM)))
+    t = min(1.0, max(0.0, (up - _mind.of(team).BOX_ATTACK_FROM) / (BOX_ATTACK_FULL - _mind.of(team).BOX_ATTACK_FROM)))
     level = t * t * (3.0 - 2.0 * t)
     roles: dict[int, np.ndarray] = {}
     if level > 0.0:
@@ -670,7 +866,7 @@ def _box_roles(state: GameState, team: Team) -> tuple[float, dict[int, np.ndarra
             if p.position not in ("GK", "LD", "CD", "RD")
             and (carrier is None or p.player_id != carrier.player_id)
         ]
-        for _, depth, across in BOX_SLOTS:
+        for _, depth, across, _belief in box_slots(_mind.of(team)):
             if not eligible:
                 break
             x = depth if team.direction == 1 else PITCH_LENGTH - depth
@@ -714,7 +910,7 @@ def _danger_level(state: GameState, team: Team, own_goal_x: float) -> float:
     if attackers:
         pts = np.array([o.pos for o in attackers])
         gaps = np.hypot(pts[:, 0] - ball.pos[0], pts[:, 1] - ball.pos[1])
-        paces = np.array([nominal_pass_speed(BALL_FRICTION_COEFF, float(g)) for g in gaps])
+        paces = _nps(BALL_FRICTION_COEFF, gaps)
         lanes = route_survival_many(ball.pos, pts, paces, BALL_FRICTION_COEFF, team.players)
         for o, lane in zip(attackers, lanes):
             reach = FUNNEL_REACH_FLOOR + (1.0 - FUNNEL_REACH_FLOOR) * float(lane)
@@ -741,6 +937,7 @@ def _collect_own_pass(player: Player, state: GameState, team: Team) -> OffBallAc
     meet, _ = best_meeting_point(
         ball.pos, ball.velocity, _ball_friction(ball), player, attacking_goal_x,
         state.opponents_of(player.team_id), height=ball.height, vz=ball.vz,
+        receiver_of_pass=True,
     )
     return OffBallAction(_clamp_to_pitch(meet), sprint=True, through=True)
 
@@ -830,7 +1027,7 @@ def _timed_run(player: Player, state: GameState) -> OffBallAction | None:
     if distance(player.pos, point) <= reach:
         # There: settle and wait for it.
         return OffBallAction(point, sprint=False)
-    budget = t_ball - TIMED_RUN_EARLY_TICKS
+    budget = t_ball - _mind.of(state.get_team(player.team_id), player).TIMED_RUN_EARLY_TICKS
     top = player.speed
     flat_out = float(reach_ticks(player.pos, player.velocity, top, point, reach))
     if flat_out > t_ball:
@@ -942,7 +1139,7 @@ def _should_engage(
     """
     if t_arrive == float("inf"):
         return False
-    claim_margin = CLAIM_MARGIN_TICKS * max(pressing, 1e-6)
+    claim_margin = _mind.cur.CLAIM_MARGIN_TICKS * max(pressing, 1e-6)
     for pid, mate_target in committed:
         try:
             mate = state.get_player(pid)
@@ -1035,6 +1232,14 @@ def _in_possession(
     just_passed = _just_passed_safely(player, state)
 
     anchor = _shape_anchor(player, ball, team, state)
+    # On the shoulder of the last defender (SHOULDER_SHARE, 0 in the engine): with his side on the ball a forward's
+    # station moves this share of the way up to SHOULDER_GAP_M short of the offside line.
+    shoulder = _mind.of(team, player).SHOULDER_SHARE
+    if shoulder > 0.0 and player.position[1] == "F" and _we_have_the_ball(state, team):
+        from ..constants import SHOULDER_GAP_M
+        ahead = (onside_limit(state, team) - float(anchor[0])) * team.direction - SHOULDER_GAP_M
+        if ahead > 0.0:
+            anchor = _clamp_to_pitch(anchor + np.array([team.direction * ahead * shoulder, 0.0]))
     # Called forward by the carrier: move the ANCHOR upfield rather than adding
     # a bonus to points around the station. A bonus could never work -- every
     # candidate is scored through the Gaussian leash centred on the anchor, so
@@ -1045,8 +1250,8 @@ def _in_possession(
     if player.attack_call is not None and player.attack_call.spot is not None:
         # Joining the attack (signals.JOIN): his run goes to his spot, which
         # keeps its lead on the ball as the attack moves on.
-        from ..signals import join_spot_now
-        anchor = _clamp_to_pitch(join_spot_now(player.attack_call, state))
+        from ..signals import run_target_now
+        anchor = _clamp_to_pitch(run_target_now(player, player.attack_call, state))
     elif player.attack_call is not None:
         anchor = _clamp_to_pitch(
             anchor + np.array([team.direction * ATTACK_RUN_RANGE, 0.0])
@@ -1077,6 +1282,11 @@ def _in_possession(
     box_level, box_roles = _box_roles(state, team)
     box_spot = box_roles.get(player.player_id)
     if box_spot is not None:
+        # Arriving late: he waits short of his spot until the cross is on, so
+        # that he meets the ball on the move (BOX_HOLD_OFF, 0 in the engine).
+        hold = _mind.of(team, player).BOX_HOLD_OFF
+        if hold > 0.0 and not _cross_is_on(state, team):
+            box_spot = box_spot - np.array([team.direction * hold, 0.0])
         anchor = _clamp_to_pitch(anchor + (box_spot - anchor) * box_level)
     carrier_pressure = 0.0
     if carrier is None or carrier.player_id != player.player_id:
@@ -1100,6 +1310,14 @@ def _in_possession(
     if _we_have_the_ball(state, team):
         onside_x = onside_limit(state, team)
 
+    if _hold.ON:
+        # Between his decisions (hold.py) he keeps the spot he chose, held onside.
+        held = _hold.held(state, player, "spot")
+        if held is not None:
+            spot = np.array(held["target"], dtype=float)
+            if onside_x is not None:
+                spot = _hold_onside(spot, onside_x, team.direction)
+            return _chosen_spot(player, state, team, spot, fresh=False)
     points = _candidate_points(player, anchor, roaming)
     if onside_x is not None:
         points = [_hold_onside(pt, onside_x, team.direction) for pt in points]
@@ -1108,18 +1326,46 @@ def _in_possession(
     # of the team on most ticks, and the scalar version was 26 of every 66
     # seconds of simulation.
     pts = np.array(points)
+    if (kinematics.INERTIA and kinematics._rust is not None and SUPPORT_SPOT_RUST
+            and hasattr(kinematics._rust, "support_spot") and _interception.COMBINE_MODE == "max"):
+        # The whole scoring in one Rust call (fb_core support_spot): his times, the passes, the lanes, the choice.
+        if kinematics.GRIP and not kinematics._grip_flat:
+            kinematics.grip_table()
+        P, V, S, R, F, everyone = _opponent_arrays(state, player.team_id, opponents)
+        claimed = dict(committed or [])
+        mates = [claimed.get(m.player_id, m.pos) for m in state.teammates_of(player.player_id)]
+        face = kinematics.face_of(player)
+        best = kinematics._rust.support_spot(
+            pts, [float(player.pos[0]), float(player.pos[1]), float(player.velocity[0]), float(player.velocity[1]),
+                  float(max(player.speed, 1e-9))],
+            None if face is None else (float(face[0]), float(face[1])),
+            P, V, S, R, F, BALL_FRICTION_COEFF, kinematics.GRIP,
+            everyone, np.array(mates).reshape(-1, 2), _move_context(player),
+            (float(ball.pos[0]), float(ball.pos[1])), (float(anchor[0]), float(anchor[1])),
+            attacking_goal_x, float(team.direction),
+            _leash_sigma(player, 1.0, roaming, compactness), _spacing_radius(player, state),
+            carrier_pressure, box_level, support, float(one_two), onside_limit(state, team),
+            None if player.last_off_ball_target is None else (
+                float(player.last_off_ball_target[0]), float(player.last_off_ball_target[1])),
+            **({"scores_out": True} if _soft.SOFT_SPOT else {}),
+        )
+        if _soft.SOFT_SPOT:
+            best = _soft.pick_spot(state, player, best)
+        best_target = anchor if best < 0 else points[best]
+        return _chosen_spot(player, state, team, best_target)
     gaps_ball = np.hypot(pts[:, 0] - ball.pos[0], pts[:, 1] - ball.pos[1])
     if kinematics.INERTIA:
-        arrive = reach_ticks(player.pos, player.velocity, max(player.speed, 1e-9), pts)
+        arrive = reach_ticks(player.pos, player.velocity, max(player.speed, 1e-9), pts,
+                             facing=kinematics.face_of(player))
     else:
         arrive = np.hypot(pts[:, 0] - player.pos[0], pts[:, 1] - player.pos[1]) / max(player.speed, 1e-9)
-    pace = np.array([nominal_pass_speed(BALL_FRICTION_COEFF, float(g)) for g in gaps_ball])
+    pace = _nps(BALL_FRICTION_COEFF, gaps_ball)
     lanes = route_survival_many(ball.pos, pts, pace, BALL_FRICTION_COEFF, opponents, arrive)
 
     if kinematics._rust is not None:
         claimed = dict(committed or [])
         mates = [claimed.get(m.player_id, m.pos) for m in state.teammates_of(player.player_id)]
-        best = kinematics._rust.best_spot(
+        best = (kinematics._rust.spot_scores if _soft.SOFT_SPOT else kinematics._rust.best_spot)(
             pts, lanes, np.array([o.pos for o in opponents]).reshape(-1, 2),
             np.array(mates).reshape(-1, 2), _move_context(player),
             (float(ball.pos[0]), float(ball.pos[1])), (float(anchor[0]), float(anchor[1])),
@@ -1129,9 +1375,12 @@ def _in_possession(
             None if player.last_off_ball_target is None else (
                 float(player.last_off_ball_target[0]), float(player.last_off_ball_target[1])),
         )
+        if _soft.SOFT_SPOT:
+            best = _soft.pick_spot(state, player, best)
         best_target = anchor if best < 0 else points[best]
         return _chosen_spot(player, state, team, best_target)
 
+    all_scores = []
     for idx, point in enumerate(points):
         value = position_value(point, attacking_goal_x)
         # Receivability is judged against the *long* ball, and floored. Scoring
@@ -1210,22 +1459,68 @@ def _in_possession(
         ) < 2.0:
             score *= 1.0 + STICKY_BONUS
 
+        all_scores.append(score)
         if score > best_score:
             best_score, best_target = score, point
 
+    if _soft.SOFT_SPOT:
+        k = _soft.pick_spot(state, player, all_scores)
+        best_target = anchor if k < 0 else points[k]
     return _chosen_spot(player, state, team, best_target)
 
 
 def _chosen_spot(
-    player: Player, state: GameState, team: Team, target: np.ndarray
+    player: Player, state: GameState, team: Team, target: np.ndarray, fresh: bool = True
 ) -> OffBallAction:
     player.last_off_ball_target = target.copy()
+    if fresh and _hold.ON:
+        _hold.keep(state, player, "spot", target=(float(target[0]), float(target[1])))
     if kinematics.GRIP:
+        if SMOOTH_PACE:
+            return _paced(target, _support_share(player, state, team, target))
         return OffBallAction(target, sprint=_support_sprint(player, state, team, target))
+    if SMOOTH_PACE:
+        return _paced(target, _ramp(distance(player.pos, target), 4.0, PACE_BAND_M))
     return OffBallAction(target, sprint=distance(player.pos, target) > 4.0)
 
 
 _MOVE_CONTEXT: dict = {}
+
+
+# The zonal pairing in Rust (fb_core zonal_pairs, 2026-11-17, speed). FB_ZONAL_RUST=0: the Python loop.
+try:
+    from fb_core import zonal_pairs as _ZONAL_PAIRS
+except ImportError:
+    _ZONAL_PAIRS = None
+if __import__("os").environ.get("FB_ZONAL_RUST", "1") == "0":
+    _ZONAL_PAIRS = None
+
+# The support search in one Rust call (fb_core support_spot, 2026-11-17, speed). FB_SUPPORT_RUST=0: the steps of before.
+SUPPORT_SPOT_RUST = __import__("os").environ.get("FB_SUPPORT_RUST", "1") != "0"
+_OPP_ARRAYS: dict = {}
+
+
+def _opponent_arrays(state: GameState, team_id: int, opponents) -> tuple:
+    """The opponents as arrays for fb_core, once a tick and side: the movers' positions, velocities, speeds,
+    control radii and facings (route_survival_many's), and everyone's position (best_spot's)."""
+    from .interception import control_radius
+
+    # The state itself, not id(state): a freed state's id is reused, and a new one at the same tick would read
+    # the old arrays. Holding it keeps its id from being reused.
+    key = (state.tick, team_id, kinematics.DECIDER)
+    got = _OPP_ARRAYS.get(team_id)
+    if got is not None and got[2] is state and got[0] == key:
+        return got[1]
+    movers = [o for o in opponents if o.speed >= 1e-9]
+    P = np.array([o.pos for o in movers], dtype=float).reshape(-1, 2)
+    V = np.array([o.velocity for o in movers], dtype=float).reshape(-1, 2)
+    S = np.array([o.speed for o in movers], dtype=float)
+    R = np.array([control_radius(o) for o in movers], dtype=float)
+    F = kinematics.faces_if(movers)
+    everyone = np.array([o.pos for o in opponents]).reshape(-1, 2)
+    out = (P, V, S, R, F, everyone)
+    _OPP_ARRAYS[team_id] = (key, out, state)
+    return out
 
 
 def _move_context(player: Player) -> list[float]:
@@ -1242,6 +1537,17 @@ def _move_context(player: Player) -> list[float]:
     return table
 
 
+def _support_share(player: Player, state: GameState, team: Team, target: np.ndarray) -> float:
+    """_support_sprint made smooth (FB_SMOOTH_PACE): the share of a sprint, by the same two tests."""
+    tempo = tempo_bias(player, team) if TEMPO_RUNS else 1.0
+    d = distance(player.pos, target)
+    far = _ramp(d, _mind.of(team, player).SUPPORT_SPRINT_GAP / tempo, PACE_BAND_M)
+    line = offside_line(state, team)
+    beyond = (float(target[0]) - line) * team.direction
+    behind = _ramp(beyond, -SUPPORT_BEHIND_MARGIN, PACE_BAND_M) * _ramp(d, 4.0, PACE_BAND_M)
+    return max(far, behind)
+
+
 def _support_sprint(player: Player, state: GameState, team: Team, target: np.ndarray) -> bool:
     """Under grip, support play is a jog: a sprinter cannot turn with the
     ball when it comes, and sprinting to every spot 4 m away had outfield
@@ -1250,7 +1556,7 @@ def _support_sprint(player: Player, state: GameState, team: Team, target: np.nda
     arriving in time is the whole point."""
     # Tempo: a high-tempo side sprints sooner, a low-tempo one later.
     tempo = tempo_bias(player, team) if TEMPO_RUNS else 1.0
-    if distance(player.pos, target) > SUPPORT_SPRINT_GAP / tempo:
+    if distance(player.pos, target) > _mind.of(team, player).SUPPORT_SPRINT_GAP / tempo:
         return True
     line = offside_line(state, team)   # where OUR players become offside
     beyond = (float(target[0]) - line) * team.direction
@@ -1267,14 +1573,23 @@ def _candidate_points(
     reweight the same points, never reach further -- so the slider changed the
     scores but not where anyone actually ended up.
     """
-    points = [anchor.copy()]
-    for radius in OFFBALL_RING_RADII:
-        scaled = radius * roaming
-        for i in range(OFFBALL_RING_POINTS):
-            angle = 2.0 * np.pi * i / OFFBALL_RING_POINTS
-            offset = np.array([np.cos(angle), np.sin(angle)]) * scaled
-            points.append(_clamp_to_pitch(player.pos + offset))
-    return points
+    # All rings in one array (the same sums: unit x radius, then clamped); 24k calls a match.
+    units = _ring_units()
+    rings = np.concatenate([player.pos[None, :] + units * (radius * roaming) for radius in OFFBALL_RING_RADII])
+    rings = np.minimum(np.maximum(rings, 0.0), _PITCH_MAX)
+    return [anchor.copy(), *rings]
+
+
+_RING_UNITS: "np.ndarray | None" = None
+_PITCH_MAX = np.array([PITCH_LENGTH, PITCH_WIDTH])
+
+
+def _ring_units() -> np.ndarray:
+    global _RING_UNITS
+    if _RING_UNITS is None:
+        _RING_UNITS = np.array([[np.cos(2.0 * np.pi * i / OFFBALL_RING_POINTS),
+                                 np.sin(2.0 * np.pi * i / OFFBALL_RING_POINTS)] for i in range(OFFBALL_RING_POINTS)])
+    return _RING_UNITS
 
 
 # -- Shape --------------------------------------------------------------------
@@ -1300,7 +1615,7 @@ def _best_outlet(carrier: Player, state: GameState, attacking_goal_x: float) -> 
     if mates:
         pts = np.array([m.pos for m in mates])
         gaps = np.hypot(pts[:, 0] - carrier.pos[0], pts[:, 1] - carrier.pos[1])
-        paces = np.array([nominal_pass_speed(BALL_FRICTION_COEFF, float(g)) for g in gaps])
+        paces = _nps(BALL_FRICTION_COEFF, gaps)
         lanes = route_survival_many(carrier.pos, pts, paces, BALL_FRICTION_COEFF,
                                     state.opponents_of(carrier.team_id))
         worth = lanes * np.array([position_value(p, attacking_goal_x) for p in pts])
@@ -1374,7 +1689,20 @@ def _ball_pressure(state: GameState, team: Team) -> float:
     Measured at the BALL, not the carrier, because the ball is held only a
     small fraction of a possession spell -- it is travelling between touches
     most of the time, and support must not switch off in between.
+
+    Once per team per decision phase (tick_cache): the same for every teammate.
     """
+    cache = tick_cache.get()
+    if cache is not None:
+        key = ("ball_pressure", team.team_id, float(state.ball.pos[0]), float(state.ball.pos[1]))
+        hit = cache.get(key)
+        if hit is None:
+            hit = cache[key] = _ball_pressure_compute(state, team)
+        return hit
+    return _ball_pressure_compute(state, team)
+
+
+def _ball_pressure_compute(state: GameState, team: Team) -> float:
     nearest = min(
         (distance(o.pos, state.ball.pos) for o in state.opponents_of(team.team_id)),
         default=float("inf"),
@@ -1426,6 +1754,11 @@ def _shape_anchor(
     slide_y = (float(ball.pos[1]) - PITCH_WIDTH / 2.0) * min(0.95, SHAPE_BLOCK_SLIDE_Y * follow)
     anchor = _clamp_to_pitch(player.assigned_pos + np.array([slide_x, slide_y]))
     if state is not None:
+        # Attacking depth with the ball, Defensive depth without (depth.py).
+        level = _depth.offensive(team) if _we_have_the_ball(state, team) else _depth.defensive(team)
+        dx = _depth.station_shift(player, team, level)
+        if dx != 0.0:
+            anchor = _clamp_to_pitch(anchor + np.array([dx, 0.0]))
         anchor = _hold_onside(anchor, onside_limit(state, team), team.direction)
     return anchor
 
@@ -1475,6 +1808,9 @@ def _hold_shape(
     rather than sitting exactly on his anchor."""
     anchor, recovering = _zone_centre(player, state, team, pressing)
     anchor = _spread_from_teammates(anchor, player, state, committed)
+    if SMOOTH_PACE:
+        return _paced(anchor, _ramp(distance(player.pos, anchor), RECOVER_SPRINT_GAP if recovering else 10.0,
+                                    PACE_BAND_M))
     sprint = distance(player.pos, anchor) > (RECOVER_SPRINT_GAP if recovering else 10.0)
     return OffBallAction(anchor, sprint=sprint)
 
@@ -1561,7 +1897,7 @@ def _zone_centre_compute(
     if not TRIANGLE_RECOVERY and not _is_outlet(player, state, team):
         # The old rule, kept behind the A/B switch: a line across the pitch.
         own_goal_x = LEFT_GOAL_X if team.direction == 1 else RIGHT_GOAL_X
-        line_x = float(state.ball.pos[0]) - team.direction * RECOVER_DEPTH
+        line_x = float(state.ball.pos[0]) - team.direction * _mind.of(team, player).RECOVER_DEPTH
         ahead = (float(anchor[0]) - line_x) * team.direction
         if ahead > 0.0:
             strength = RECOVER_BASE + (1.0 - RECOVER_BASE) * _danger(state.ball.pos, own_goal_x)
@@ -1581,7 +1917,7 @@ def _zone_centre_compute(
         if dist > 1e-6:
             u = to_goal / dist
             danger = _danger(ball, own_goal_x)
-            need = min(RECOVER_DEPTH, dist)
+            need = min(_mind.of(team, player).RECOVER_DEPTH, dist)
             ahead = need - float((anchor - ball) @ u)
             # Into the triangle: fully for a player recovering, and for one
             # already goal-side by how near our goal the ball is -- a man
@@ -1640,7 +1976,7 @@ def _not_too_deep(anchor: np.ndarray, state: GameState, team: Team) -> np.ndarra
     weight = min(1.0, max(0.0, (LINE_FADE_FAR - ball_r) / (LINE_FADE_FAR - DANGER_FAR)))
     if weight <= 0.0:
         return anchor
-    floor = max(STATION_MIN_FROM_GOAL, LINE_SHARE * ball_r)
+    floor = max(STATION_MIN_FROM_GOAL, _mind.of(team).LINE_SHARE * ball_r)
     out = anchor - goal
     r = float(np.hypot(out[0], out[1]))
     if r >= floor:
@@ -1740,6 +2076,17 @@ def _zonal_assignment_compute(
     if not defenders or not threats:
         return {}, centres
     dangers = [_danger(t.pos, own_goal[0]) for t in threats]
+    if _ZONAL_PAIRS is not None:
+        # The pairing in Rust (fb_core zonal_pairs, math.hypot bit for bit): the same marks, in the same order.
+        index = {t.player_id: j for j, t in enumerate(threats)}
+        order = _ZONAL_PAIRS(
+            np.array([d.pos for d in defenders], dtype=float).reshape(-1, 2),
+            np.array([centres[d.player_id] for d in defenders], dtype=float).reshape(-1, 2),
+            np.array([t.pos for t in threats], dtype=float).reshape(-1, 2),
+            np.array(dangers, dtype=float), np.array([man_marking_bias(d, team) for d in defenders], dtype=float),
+            float(_mind.of(team).ZONE_RADIUS), float(ZONE_POS_WEIGHT),
+            [index.get(d.marking_id, -1) for d in defenders], bool(STICKY_MARKS), float(MARK_KEEP))
+        return {defenders[i].player_id: threats[j] for i, j in order}, centres
     pairs = sorted(
         (_zone_gap(d, centres[d.player_id], t), i, j)
         for i, d in enumerate(defenders)
@@ -1777,7 +2124,7 @@ def _zone_reach(defender: Player, team: Team, danger: float) -> float:
     The urgency near our goal is built in: `danger`, the man's, takes a low
     setting back to ZONE_RADIUS."""
     setting = man_marking_bias(defender, team)
-    return ZONE_RADIUS * (setting + max(0.0, 1.0 - setting) * danger)
+    return _mind.of(team).ZONE_RADIUS * (setting + max(0.0, 1.0 - setting) * danger)
 
 
 def _zone_gap(defender: Player, centre: np.ndarray, threat: Player) -> float:
@@ -1835,8 +2182,13 @@ def _mark_action(
         return None
     man_speed = float(np.hypot(man.velocity[0], man.velocity[1]))
     sprint = distance(player.pos, spot) > MARK_SPRINT_GAP or man_speed > JOG_SHARE * player.speed
+    share = None
+    if SMOOTH_PACE:
+        share = max(_ramp(distance(player.pos, spot), MARK_SPRINT_GAP, PACE_BAND_M),
+                    _ramp(man_speed, JOG_SHARE * player.speed, PACE_BAND_SPEED * player.speed))
+        sprint = share > 0.5
     return OffBallAction(
-        spot, sprint=sprint,
+        spot, sprint=sprint, sprint_share=share,
         press_velocity=man.velocity * strength if kinematics.INERTIA else None,
         marking_id=man.player_id,
     )
@@ -1865,6 +2217,8 @@ def _zonal_mark_detail(
     reach = _zone_reach(player, team, danger)
     if STICKY_MARKS and player.marking_id == man.player_id:
         reach *= MARK_KEEP
+    # ZONE_FULL as a share of the zone: both plain constants, so a mind that
+    # scales its zone (reach, _zone_reach) scales this with it.
     full = ZONE_FULL * reach / ZONE_RADIUS
     in_zone = min(1.0, max(0.0, (reach - _zone_gap(player, centre, man)) / (reach - full)))
     strength = in_zone * (ZONE_MARK_FLOOR + (1.0 - ZONE_MARK_FLOOR) * closeness)
@@ -1879,7 +2233,7 @@ def _zonal_mark_detail(
     side = normalize(side)
     # Tight from ZONE_THREAT_NEAR in, like the marking strength: standing off by
     # the shot-danger range kept a man 20 m out marked from 2.2 m.
-    standoff = MARK_STANDOFF_FAR + (MARK_STANDOFF_NEAR - MARK_STANDOFF_FAR) * closeness
+    standoff = _mind.of(team, player).MARK_STANDOFF_FAR + (_mind.of(team, player).MARK_STANDOFF_NEAR - _mind.of(team, player).MARK_STANDOFF_FAR) * closeness
     spot = man.pos + side * standoff
     return _clamp_to_pitch(centre + (spot - centre) * strength), strength, man
 
@@ -1994,7 +2348,7 @@ def _press_set(
     if others:
         pts = np.array([o.pos for o in others])
         gaps = np.hypot(pts[:, 0] - carrier.pos[0], pts[:, 1] - carrier.pos[1])
-        paces = np.array([nominal_pass_speed(BALL_FRICTION_COEFF, float(g)) for g in gaps])
+        paces = _nps(BALL_FRICTION_COEFF, gaps)
         lanes = route_survival_many(carrier.pos, pts, paces, BALL_FRICTION_COEFF, team.players)
         for j, (o, lane) in enumerate(zip(others, lanes)):
             reach = FUNNEL_REACH_FLOOR + (1.0 - FUNNEL_REACH_FLOOR) * float(lane)
@@ -2017,7 +2371,7 @@ def _press_set(
             cover[i, j] = 1.0 / (1.0 + math.exp((t_d - t_pass[j]) / PRESS_TAU))
         # First moment he can stand goal-side of the carrier's run.
         if kinematics.INERTIA:
-            need = reach_ticks(d.pos, d.velocity, d.speed, path)
+            need = reach_ticks(d.pos, d.velocity, d.speed, path, facing=kinematics.face_if(d))
         else:
             need = np.hypot(path[:, 0] - d.pos[0], path[:, 1] - d.pos[1]) / d.speed
         ok = np.nonzero(need <= ts)[0]
@@ -2102,7 +2456,7 @@ def _may_leave_zone(
         if carrier is None:
             return True
         # The first man: below neutral he must be able to get there in time.
-        s = defensive_bias(player, team) * (1.0 + DANGER_PRESS_GAIN * danger)
+        s = defensive_bias(player, team) * (1.0 + _mind.of(team, player).DANGER_PRESS_GAIN * danger)
         return s >= 1.0 or t_arrive <= PRESS_FIRST_TICKS * s / (1.0 - s)
     if carrier is None:
         # Against when they can FIRST collect it, not against when they could
@@ -2114,7 +2468,7 @@ def _may_leave_zone(
     # Further out, against a carrier running at goal, only a man near enough.
     in_front = danger > 0.0 or (
         _running_at_goal(carrier, own_goal_x)
-        and t_arrive <= FRONT_MAN_TICKS * defensive_bias(player, team)
+        and t_arrive <= _mind.of(team, player).FRONT_MAN_TICKS * defensive_bias(player, team)
     )
     if in_front and _goal_side_of(player, carrier, own_goal_x) and not any(
         _goal_side_of(m, carrier, own_goal_x) for m in mates
@@ -2233,6 +2587,10 @@ def _gk_decision(
                 return OffBallAction(target, sprint=True, dive=True, pace=GK_DIVE_SPEED)
             return OffBallAction(target, sprint=True, dive=True)
 
+    if GK_SWEEP and ball.owner_id is None and ball.state != "in_shot":
+        action = _gk_loose_ball(player, state, own_goal_x, team)
+        if action is not None:
+            return action
     if ball.owner_id is None and distance(ball.pos, player.pos) < 10.0:
         return OffBallAction(ball.pos.copy(), sprint=True)
 
@@ -2248,10 +2606,100 @@ def _gk_decision(
     moving = owner.velocity if owner is not None else ball.velocity
     tracking = _gk_spot(ball.pos + moving, own_goal_x, team) - target
     urgent = _danger(ball.pos, own_goal_x) > 0.0
+    share = (1.0 if urgent else _ramp(distance(player.pos, target), 4.0, PACE_BAND_M)) if SMOOTH_PACE else None
     return OffBallAction(
-        target, sprint=urgent or distance(player.pos, target) > 4.0,
+        target, sprint=urgent or distance(player.pos, target) > 4.0, sprint_share=share,
         press_velocity=tracking if kinematics.INERTIA and urgent else None,
     )
+
+
+# The keeper and a ball nobody has (FB_GK_SWEEP). The user, 2026-11-13:
+# keepers let in balls that were never shots -- a pass its man missed rolling
+# on into the goal, whoever played it -- and do not come out for a ball they
+# could reach before any opponent. Now, for any ball without an owner that is
+# not a shot (shots keep their own reading above):
+#   - heading into his goal: its path (rolling or in the air, the ball's own
+#     physics) crosses his line between the posts and under the bar -- he goes
+#     to the first point of that path he can reach (pursuit.ball_intercept_point),
+#     or to where it crosses the line;
+#   - his to claim: the first point he can reach is inside his penalty area and
+#     he gets there GK_SWEEP_MARGIN_TICKS before any opponent can reach the ball,
+#     and no team-mate it was played to gets there before the opponents do --
+#     he comes and takes it.
+# Both on top of the old rule, which stays: a sprint at where the ball is once
+# it is within 10 m (measured: alone, the race rule gathered fewer balls).
+# Off: only the old rule.
+GK_SWEEP = __import__("os").environ.get("FB_GK_SWEEP", "1") != "0"
+GK_SWEEP_MARGIN_TICKS = _mind.BASE["GK_SWEEP_MARGIN_TICKS"]     # a mind gene (decisions/mind.py)
+GK_SWEEP_HORIZON = 90
+
+
+def _gk_loose_ball(player: Player, state: GameState, own_goal_x: float, team: Team) -> OffBallAction | None:
+    from ..physics import in_penalty_area, keeper_reach
+    from ..constants import CROSSBAR_HEIGHT
+
+    ball = state.ball
+    friction = _ball_friction(ball)
+    reach = keeper_reach(player, 0.0)
+    path, hs = _ball_path(ball, friction, GK_SWEEP_HORIZON)
+    if path is None:
+        return None
+    # Heading into his goal?
+    beyond = (path[:, 0] - own_goal_x) * team.direction <= 0.0
+    if beyond.any():
+        k = int(np.argmax(beyond))
+        y = float(path[k, 1])
+        if GOAL_TOP_Y - 0.3 <= y <= GOAL_BOTTOM_Y + 0.3 and float(hs[k]) <= CROSSBAR_HEIGHT:
+            meet, _t = ball_intercept_point(ball.pos, ball.velocity, friction, player, max_ticks=max(k, 1),
+                                            height=float(ball.height), vz=float(ball.vz), reach=reach)
+            if (float(meet[0]) - own_goal_x) * team.direction < 0.5:
+                meet = np.array([own_goal_x + 0.5 * team.direction, float(np.clip(y, GOAL_TOP_Y, GOAL_BOTTOM_Y))])
+            return OffBallAction(meet, sprint=True)
+    # His to claim?
+    if not any(in_penalty_area(pt, own_goal_x) for pt in path[::5]):
+        return None
+    meet, t_me = ball_intercept_point(ball.pos, ball.velocity, friction, player, max_ticks=GK_SWEEP_HORIZON,
+                                      height=float(ball.height), vz=float(ball.vz), reach=reach, in_pitch=True)
+    if t_me >= GK_SWEEP_HORIZON or not in_penalty_area(meet, own_goal_x):
+        return None
+    t_opp = min((ball_intercept_point(ball.pos, ball.velocity, friction, o, max_ticks=GK_SWEEP_HORIZON,
+                                      height=float(ball.height), vz=float(ball.vz),
+                                      reach=control_radius(o), in_pitch=True)[1]
+                 for o in state.opponents_of(player.team_id) if o.position != "GK"), default=float("inf"))
+    margin = _mind.of(team, player).GK_SWEEP_MARGIN_TICKS
+    if getattr(state, "aerial", False):
+        from ..constants import CONTROL_HEIGHT as _HIGH
+        k = min(max(int(round(t_me)), 1), len(hs)) - 1
+        if float(hs[k]) > _HIGH:
+            # A high ball (GameState.aerial): his hands reach above any head and win a level race.
+            margin = 0.0
+    if t_me + margin > t_opp:
+        return None
+    mate_id = ball.intended_receiver_id if ball.state == "in_pass" else None
+    if mate_id is not None and mate_id != player.player_id:
+        mate = state.get_player(mate_id)
+        if mate is not None and mate.team_id == player.team_id:
+            t_mate = ball_intercept_point(ball.pos, ball.velocity, friction, mate, max_ticks=GK_SWEEP_HORIZON,
+                                          height=float(ball.height), vz=float(ball.vz),
+                                          reach=control_radius(mate), in_pitch=True)[1]
+            if t_mate < t_opp:
+                return None          # his team-mate's ball, safely
+    return OffBallAction(meet, sprint=True)
+
+
+def _ball_path(ball: Ball, friction: float, horizon: int):
+    """The ball's next `horizon` positions and heights (its own physics), or
+    (None, None) when it is not moving."""
+    if airborne(float(ball.height), float(ball.vz)):
+        path, hs = trajectory(ball.pos, ball.velocity, float(ball.height), float(ball.vz), friction, horizon)
+        return np.asarray(path, dtype=float), np.asarray(hs, dtype=float)
+    from ..ball_physics import travel_distance
+    speed = float(np.hypot(ball.velocity[0], ball.velocity[1]))
+    if speed < 1e-6:
+        return None, None
+    u = ball.velocity / speed
+    along = np.array([travel_distance(speed, friction, float(t)) for t in range(1, horizon + 1)])
+    return ball.pos[None, :] + along[:, None] * u[None, :], np.zeros(horizon)
 
 
 def _gk_spot(ball_pos: np.ndarray, own_goal_x: float, team: Team) -> np.ndarray:
@@ -2276,7 +2724,7 @@ def _gk_spot(ball_pos: np.ndarray, own_goal_x: float, team: Team) -> np.ndarray:
     u = normalize(ball_pos - hit)
     if float(np.hypot(u[0], u[1])) < 1e-9:
         u = np.array([float(team.direction), 0.0])
-    spot = hit + u * GK_ADVANCE
+    spot = hit + u * _mind.of(team).GK_ADVANCE
     line = own_goal_x + 0.5 * team.direction
     if (float(spot[0]) - line) * team.direction < 0.0:
         spot[0] = line
@@ -2297,7 +2745,13 @@ def _predict_goal_crossing_y(ball: Ball, goal_x: float) -> float | None:
 
 def _crossing_height(ball: Ball, goal_x: float) -> float:
     """How high the ball is when it reaches the line; below 0, it has landed."""
-    return height_after(ball.height, ball.vz, float((goal_x - ball.pos[0]) / ball.velocity[0]))
+    t = float((goal_x - ball.pos[0]) / ball.velocity[0])
+    if airborne(ball.height, ball.vz) and t > 0.0:
+        pace = float(np.hypot(ball.velocity[0], ball.velocity[1]))
+        t = air_ticks(pace, pace * t)    # slowed by the air (ball_flight.AIR_DRAG)
+        if not math.isfinite(t):
+            return -math.inf             # it comes down long before
+    return height_after(ball.height, ball.vz, t)
 
 
 def _shot_threatens(ball: Ball, own_goal_x: float) -> bool:
@@ -2447,8 +2901,25 @@ def _eta(player: Player, point: np.ndarray) -> float:
     """Ticks for `player` to reach `point`: from his actual motion under
     inertia, else the old straight line at top speed."""
     if kinematics.INERTIA:
-        return float(reach_ticks(player.pos, player.velocity, player.speed, point))
+        return float(reach_ticks(player.pos, player.velocity, player.speed, point,
+                                 facing=kinematics.face_if(player)))
     return distance(player.pos, point) / player.speed
+
+
+def _etas(player: Player, points: np.ndarray) -> np.ndarray:
+    """_eta to many points at once, one call."""
+    points = np.asarray(points, float).reshape(-1, 2)
+    if not len(points):
+        return np.zeros(0)
+    if kinematics.INERTIA:
+        f = kinematics.face_if(player)
+        n = len(points)
+        if f is None:
+            return np.asarray(reach_ticks(player.pos, player.velocity, player.speed, points), float).reshape(n)
+        return np.asarray(reach_ticks(np.repeat(player.pos[None, :], n, 0), np.repeat(player.velocity[None, :], n, 0),
+                                      np.full(n, float(player.speed)), points, np.zeros(n),
+                                      facing=np.repeat(np.asarray(f, float)[None, :], n, 0)), float).reshape(n)
+    return np.hypot(points[:, 0] - player.pos[0], points[:, 1] - player.pos[1]) / player.speed
 
 
 
@@ -2557,13 +3028,17 @@ def _is_our_best_collector(
     target = state.ball.pos if at is None else at
     if player.speed <= 1e-9:
         return False
+    # The taker of a restart cannot take his own ball again (physics.RESTART_LAW).
+    taker_id = getattr(state.ball, "restart_taker_id", None)
+    if taker_id == player.player_id:
+        return False
 
     def eta(p: Player) -> float:
         return _eta_to_ball(p, state) if at is None else _eta(p, target)
 
     mine = eta(player)
     for mate in state.teammates_of(player.player_id):
-        if mate.speed <= 1e-9:
+        if mate.speed <= 1e-9 or mate.player_id == taker_id:
             continue
         if eta(mate) < mine:
             return False

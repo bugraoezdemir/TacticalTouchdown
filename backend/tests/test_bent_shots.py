@@ -57,12 +57,14 @@ def _flight(state, cand):
 
 # -- The arc -----------------------------------------------------------------
 
-def test_a_ball_turns_in_the_air_and_keeps_its_pace():
+def test_a_ball_turns_in_the_air_and_slows_only_with_the_air():
     vel = np.array([1.0, 0.0])
     pos, h, vz = np.zeros(2), 0.0, 0.2
     for _ in range(10):
         pos, vel, h, vz = step(pos, vel, h, vz, SHOT_FRICTION_COEFF, curl=0.02)
-    assert np.hypot(*vel) == pytest.approx(1.0)
+    from app.engine.ball_flight import air_pace
+
+    assert np.hypot(*vel) == pytest.approx(air_pace(1.0, 10))
     assert math.atan2(vel[1], vel[0]) == pytest.approx(0.2)
 
 
@@ -88,7 +90,11 @@ def test_arc_point_is_the_flight_itself():
     pos, h = start, 0.0
     for k in range(1, int(T)):
         pos, vel, h, vz = step(pos, vel, h, vz, SHOT_FRICTION_COEFF, BEND_CURL)
-        assert np.linalg.norm(pos - arc_point(start, aim, k / T, BEND_CURL * T)) < 0.15
+        # Its share of the way by distance: the air slows it (ball_flight.AIR_DRAG).
+        from app.engine.ball_flight import air_dist
+
+        share = air_dist(vh, k) / dist
+        assert np.linalg.norm(pos - arc_point(start, aim, share, BEND_CURL * T)) < 0.35  # drag bends it more late on: up to 0.33 m off over 25 m
 
 
 @pytest.mark.parametrize("curl", [BEND_CURL, -BEND_CURL])
@@ -126,7 +132,8 @@ def test_the_keeper_reads_the_flight_not_the_spin_so_he_comes_right_late():
         if ball.pos[0] < 104.0:
             errors.append(abs(ob._predict_goal_crossing_y(ball, 105.0) - TOP_CORNER[1]))
     assert errors[0] > 3.0
-    assert errors[-1] < 0.5
+    # 0.6, was 0.5: slowed by the air (AIR_DRAG) it bends more per metre late on.
+    assert errors[-1] < 0.6
 
 
 def test_prediction_goes_by_the_flight_as_it_is_now():

@@ -42,6 +42,13 @@ class MatchSpec:
     # Defaulted, so they must follow every required field.
     home_player_biases: dict = field(default_factory=dict)
     away_player_biases: dict = field(default_factory=dict)
+    # Each side as genes of its mind (decisions/mind.py); None or empty = the engine as it is.
+    home_mind: dict | None = None
+    away_mind: dict | None = None
+    # Each player's own mind by squad slot (personal minds, workplan WP10); a slot missing or empty = his
+    # side's mind above.
+    home_player_minds: dict | None = None
+    away_player_minds: dict | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -93,6 +100,13 @@ def simulate(
         home_tactics=replace(spec.home_tactics),
         away_tactics=replace(spec.away_tactics),
     )
+    from .decisions import mind as _mind
+    state.home_team.mind = _mind.make(spec.home_mind)
+    state.away_team.mind = _mind.make(spec.away_mind)
+    for team, minds in ((state.home_team, spec.home_player_minds), (state.away_team, spec.away_player_minds)):
+        for slot, genes in (minds or {}).items():
+            if genes:
+                team.players[int(slot)].mind = _mind.make(genes)
     # Both sides get a manager: an AI opponent should react whether or not the
     # other side is the user. Scoring windows happens regardless, so the reward
     # log exists even with reactions disabled -- that is the control arm.

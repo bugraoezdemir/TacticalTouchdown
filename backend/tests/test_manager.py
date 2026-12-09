@@ -121,7 +121,29 @@ def test_reset_keeps_the_user_exempt():
     assert sim._manager.away.enabled is True
 
 
-def test_in_a_league_fixture_the_users_side_never_reacts():
+@pytest.fixture
+def reactive_league(monkeypatch):
+    """League matches with in-match reactions on (FB_TOURNEY_REACTIVE=1); off
+    by default since 2026-11-05."""
+    import app.api.routes.tournament as routes
+    import app.engine.tournament as engine
+
+    monkeypatch.setattr(routes, "REACTIVE", True)
+    monkeypatch.setattr(engine, "REACTIVE", True)
+
+
+@pytest.mark.parametrize("endpoint", [None, "/simulate/reset"])
+def test_with_reactions_off_nobody_in_a_league_match_adapts(endpoint):
+    client, sim, tr = _client()
+    client.post("/tournament/create", json={"seed": 5, "user_team_index": 0})
+    client.post("/tournament/start-match")
+    if endpoint:
+        client.post(endpoint)
+    assert sim._manager.home.enabled is False
+    assert sim._manager.away.enabled is False
+
+
+def test_in_a_league_fixture_the_users_side_never_reacts(reactive_league):
     """Whichever venue. Ids are rebuilt per fixture, so this must be resolved
     from the tournament's user_team_id, not from home/away."""
     client, sim, tr = _client()
@@ -132,7 +154,9 @@ def test_in_a_league_fixture_the_users_side_never_reacts():
     client.post("/tournament/start-match")
     state = sim._state
 
-    user_is_home = state.home_team.team_id == user_id
+    # Through the fixture: the live sides are home=1 / away=2 whatever the
+    # tournament ids are (the user now starts in League 4, often away).
+    user_is_home = tr._live_fixture.home_id == user_id
     ours = sim._manager.home if user_is_home else sim._manager.away
     theirs = sim._manager.away if user_is_home else sim._manager.home
 
@@ -193,7 +217,7 @@ def _exemption(sim, user_name: str) -> tuple[bool, bool]:
     return ours.enabled, theirs.enabled
 
 
-def test_the_user_is_exempt_at_every_venue_across_the_season():
+def test_the_user_is_exempt_at_every_venue_across_the_season(reactive_league):
     client, sim, tr = _client()
     created = client.post(
         "/tournament/create", json={"seed": 5, "user_team_index": 0}
@@ -222,7 +246,7 @@ def test_the_user_is_exempt_at_every_venue_across_the_season():
 
 
 @pytest.mark.parametrize("endpoint", ["/simulate/start", "/simulate/reset"])
-def test_pressing_play_or_reset_keeps_the_right_side_exempt_away(endpoint):
+def test_pressing_play_or_reset_keeps_the_right_side_exempt_away(endpoint, reactive_league):
     """Both re-attach a manager, so both can pick the wrong side."""
     client, sim, tr = _client()
     created = client.post(

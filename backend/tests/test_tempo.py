@@ -17,6 +17,15 @@ from app.engine.decisions.pace import progress_factor, tempo_factor, wait_gain, 
 from app.engine.factory import build_test_state
 
 
+@pytest.fixture(autouse=True)
+def _old_value_scale(monkeypatch):
+    """These pin the slider maths on the old value scale (no value map, no
+    loss cost); the value map has its own tests (test_value_map.py)."""
+    from app.engine import value_map
+    monkeypatch.setattr(value_map, "VALUE_MAP", False)
+
+
+
 @pytest.fixture
 def paced(monkeypatch):
     monkeypatch.setattr(kinematics, "GRIP", True)
