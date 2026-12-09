@@ -1,6 +1,6 @@
 [package]
 name = "fb_engine"
-version = "0.0.1"
+version = "0.1.0"
 edition = "2021"
 description = "The WS-FB match engine in Rust (Workplan WP11); the Python engine in backend/app is the reference."
 

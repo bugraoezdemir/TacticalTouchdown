@@ -1,15 +1,14 @@
 # Tactical Touchdown
 
 <!-- play:start -->
-**Play the latest version, v0.0.9.1: https://bugraoezdemir.github.io/TacticalTouchdown/**
-
-Preview of v0.1.0, still changing: https://bugraoezdemir.github.io/TacticalTouchdown/next/ (updated 2026-12-09). Its games are saved apart from the releases and may not carry over.
+**Play the latest version, v0.1.0: https://bugraoezdemir.github.io/TacticalTouchdown/**
 
 Every version keeps its own link, and a game you started in one stays there.
 
 | Version | Released | Play | What's new |
 |---|---|---|---|
-| v0.0.9.1 (latest) | 2026-11-03 | [play](https://bugraoezdemir.github.io/TacticalTouchdown/v0.0.9.1/) | An 18-team season with your tactics: the first version that runs in the browser. |
+| v0.1.0 (latest) | 2026-12-09 | [play](https://bugraoezdemir.github.io/TacticalTouchdown/v0.1.0/) | Two ways to play: a ladder of 4 leagues with promotion and relegation, or one league of 18. You manage one club over many seasons, with transfers, and every player's mind learns as it goes. |
+| v0.0.9.1 | 2026-11-03 | [play](https://bugraoezdemir.github.io/TacticalTouchdown/v0.0.9.1/) | An 18-team season with your tactics: the first version that runs in the browser. |
 <!-- play:end -->
 
 Tactical Touchdown is a football simulation. You manage one club: you set its tactics and its strategy, and you buy and sell players in the transfer window between seasons. Every match is played by the full engine, including the ones you do not watch.
