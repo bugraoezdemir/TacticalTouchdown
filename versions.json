@@ -1,11 +1,12 @@
 {
-  "latest": "0.0.9.1",
-  "next": {
-    "version": "0.1.0",
-    "date": "2026-12-09",
-    "note": "Ladder or League with any club; every player's mind learns; transfers by day; a page for every player and club"
-  },
+  "latest": "0.1.0",
+  "next": null,
   "releases": [
+    {
+      "version": "0.1.0",
+      "date": "2026-12-09",
+      "note": "Two ways to play: a ladder of 4 leagues with promotion and relegation, or one league of 18. You manage one club over many seasons, with transfers, and every player's mind learns as it goes."
+    },
     {
       "version": "0.0.9.1",
       "date": "2026-11-03",

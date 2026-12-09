@@ -1,1 +1,1 @@
-{"wheel": "fb_core-0.1.0-cp314-cp314-pyemscripten_2026_0_wasm32.whl", "table": "fb_grip_table_10e9400ca641.npy"}
+{"wheel": "fb_core-0.1.0-cp314-cp314-pyemscripten_2026_0_wasm32.whl", "wheels": ["fb_core-0.1.0-cp314-cp314-pyemscripten_2026_0_wasm32.whl", "fb_engine-0.0.1-cp314-cp314-pyemscripten_2026_0_wasm32.whl"], "table": "fb_grip_table_332944f87ed6.npy", "start": ["ladder.pkl.gz", "league.pkl.gz"]}
